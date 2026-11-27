@@ -132,6 +132,14 @@ set_tests_properties(invariance PROPERTIES FIXTURES_REQUIRED testrepo TIMEOUT 60
 add_test(NAME dump_smoke COMMAND gitgraph_dump "${GG_TEST_REPO}")
 set_tests_properties(dump_smoke PROPERTIES FIXTURES_REQUIRED testrepo)
 
+# Un commit con timestamp INT64_MAX non e' rappresentabile dalle API tempo:
+# il dump deve mostrare il fallback "-" invece di una data costruita da tm
+# non inizializzato. Il repository e' creato dalla fixture di make_test_repo.
+add_test(NAME dump_invalid_date COMMAND gitgraph_dump "${GG_LONGREFS_REPO}")
+set_tests_properties(dump_invalid_date PROPERTIES
+                     FIXTURES_REQUIRED testrepo
+                     PASS_REGULAR_EXPRESSION "genitori: [0-9a-f]+  -  Test +huge")
+
 # Igiene dei file di testo: src/ e tests/ sono ASCII. Fallisce se un file
 # contiene un byte oltre 0x7F (compresi i byte C3 82 / C3 83 del mojibake).
 # Script CMake puro, gira senza compilare e senza fixture.

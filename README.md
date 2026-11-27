@@ -468,11 +468,12 @@ screenshot headless, ma funzionano anche con la finestra.
 
     ctest --test-dir build --output-on-failure
 
-Quindici test, nessuno con finestra:
+Sedici test senza finestra (15 se la GUI non e' compilata):
 
-1. `make_test_repo` genera il repository di prova (la fixture rimuove prima il
-   solo percorso atteso `<build>/test-repos/gitgraph_test_repo`, scritto nel
-   codice della fixture);
+1. `make_test_repo` genera il repository di prova e un secondo repository con
+   un branch e un tag dal nome oltre 512 byte (la fixture rimuove prima i soli
+   percorsi attesi `<build>/test-repos/gitgraph_test_repo` e
+   `<build>/test-repos/longrefs`, scritti nel codice della fixture);
 2. `core` verifica parsing, topologia, modello dei branch, alias, motivazioni
    (in particolare il padre suggerito e la motivazione che lo dichiara),
    override, long-lived, determinismo, quoting degli argomenti,
@@ -489,7 +490,7 @@ Quindici test, nessuno con finestra:
    troncato: la lunghezza necessaria e' dichiarata e il buffer e' dimensionato
    sul caso peggiore) e sicurezza della ricerca di git:
    un `git.exe` finto nella directory corrente non deve mai essere eseguito al
-   posto del vero;
+   posto del vero; verifica inoltre che `err` sia davvero opzionale (chiamate con `NULL` e con `err_size == 0`, nei percorsi di successo e di errore) e che un branch e un tag con nome oltre 512 byte arrivino integri da `GitData` a `History` e `Layout`;
 3. `config` verifica `graph.cfg`: sezioni, commenti su righe dedicate, `#` e
    `;` dentro i nomi, BOM/CRLF, wildcard con ordine naturale, barra
    attraversata, priorita' della prima riga che corrisponde, riferimenti remoti
@@ -558,7 +559,9 @@ Quindici test, nessuno con finestra:
    un tratto orizzontale** e che **nessun punto di un'altra catena stia dentro
    un tratto verticale**;
 6. `dump_smoke` esegue lo strumento di dump;
-7. `invariance` verifica che la genealogia non dipenda dall'ordine alfabetico:
+7. `dump_invalid_date` verifica che un timestamp non rappresentabile venga
+   mostrato come `-` invece di produrre una data da dati non inizializzati;
+8. `invariance` verifica che la genealogia non dipenda dall'ordine alfabetico:
    per ogni gruppo di branch con nidificazione o fratelli (nel repository di
    prova `branch1`/`branch2`, `branch1`/`sp`, `oA`/`oB`/`oC`,
    `amb1`/`amb2`/`ambbase`, `feature-x`/`rb`/`rm`) costruisce tutte le
@@ -580,19 +583,19 @@ Quindici test, nessuno con finestra:
    punto, modalita' A e B con i nomi in entrambi gli ordini): tutti devono
    risultare `ambigui` con l'altro come unico candidato e un solo padre
    suggerito per data;
-8. `make_scale_small` + `scale_small`: ~363 riferimenti / 10.000 commit entro
+9. `make_scale_small` + `scale_small`: ~363 riferimenti / 10.000 commit entro
    3 s; il test stampa il numero di corsie rispetto ai rami (senza remoti nel
    generatore sono uguali) e verifica che non ci sia una corsia anonima;
-9. `make_scale_large` + `scale_large`: ~1130 riferimenti / 50.000 commit entro
+10. `make_scale_large` + `scale_large`: ~1130 riferimenti / 50.000 commit entro
    30 s (determinismo verificato anche sul repository grande); misura il
    **filtro locale** su 50.000 commit e verifica che resti sotto 100 ms;
-10. `make_scale_deep` + `scale_deep`: ~890 riferimenti / 20.000 commit entro
+11. `make_scale_deep` + `scale_deep`: ~890 riferimenti / 20.000 commit entro
    15 s, con ogni branch nato dal precedente (catena profonda): verifica il
    controllo delle relazioni circolari e l'ordinamento dei padri;
-11. `encoding` verifica che i file in `src/` e `tests/` siano **ASCII**: fallisce
+12. `encoding` verifica che i file in `src/` e `tests/` siano **ASCII**: fallisce
     se un file contiene un byte oltre `0x7F` (quindi anche i byte `C3 82` /
     `C3 83` del mojibake). Script CMake puro, senza compilare;
-12. `gui_headless` (solo se la GUI e' compilata) disegna due fotogrammi in
+13. `gui_headless` (solo se la GUI e' compilata) disegna due fotogrammi in
     modalita' headless (driver video `dummy`, renderer software), salva un BMP
     (`<build>/gui_headless.bmp`) ed esce: verifica che la scena si costruisca e
     si disegni senza finestra (la riga `render: ...` stampata dall'eseguibile

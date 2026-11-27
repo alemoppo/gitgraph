@@ -71,5 +71,12 @@ gg_git_or_fail(git init -q -b main "${gg_longrefs}")
 gg_git_or_fail(git -C "${gg_longrefs}" config core.longpaths true)
 gg_git_or_fail(git -C "${gg_longrefs}" -c user.name=Test
     -c user.email=test@example.com commit -q --allow-empty -m base)
+# Timestamp non rappresentabile: il dump deve mostrare il fallback, non una
+# data costruita da struct tm non inizializzata.
+gg_git_or_fail("${CMAKE_COMMAND}" -E env
+    "GIT_AUTHOR_DATE=@9223372036854775807 +0000"
+    "GIT_COMMITTER_DATE=@9223372036854775807 +0000"
+    git -C "${gg_longrefs}" -c user.name=Test -c user.email=test@example.com
+    commit -q --allow-empty -m huge)
 gg_git_or_fail(git -C "${gg_longrefs}" branch "${long_name}")
 gg_git_or_fail(git -C "${gg_longrefs}" tag "${long_name}")

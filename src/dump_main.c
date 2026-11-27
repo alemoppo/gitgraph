@@ -32,14 +32,25 @@
 
 static void format_date(int64_t unix_time, char out[32])
 {
+    out[0] = '-';
+    out[1] = '\0';
     time_t t = (time_t)unix_time;
+    /* se time_t e' piu' stretto di int64_t, la conversione puo' troncare:
+     * il round-trip la rende esplicita e ci fermiamo sul fallback */
+    if ((int64_t)t != unix_time)
+        return;
     struct tm tmv;
 #ifdef _WIN32
-    gmtime_s(&tmv, &t);
+    if (gmtime_s(&tmv, &t) != 0)
+        return;
 #else
-    gmtime_r(&t, &tmv);
+    if (!gmtime_r(&t, &tmv))
+        return;
 #endif
-    strftime(out, 32, "%Y-%m-%d %H:%MZ", &tmv);
+    if (strftime(out, 32, "%Y-%m-%d %H:%MZ", &tmv) == 0) {
+        out[0] = '-';
+        out[1] = '\0';
+    }
 }
 
 static const char *state_name(ParentState st)
