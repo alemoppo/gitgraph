@@ -459,7 +459,10 @@ segnala l'errore. Se il carico fallisce, la schermata
 iniziale mostra l'errore e permette di riprovare (in modalita' headless,
 invece, l'errore termina il programma). Durante il disegno, un altro
 repository trascinato sulla finestra sostituisce quello aperto; `F5`
-ricarica sempre quello corrente.
+ricarica sempre quello corrente. Le opzioni `--select` e `--filter` si
+applicano al repository scelto: se non sono valide, in modalita' interattiva
+compare un avviso nella barra di stato, mentre in modalita' headless il
+programma termina con errore.
 
 La finestra e' facoltativa per la verifica: con `--headless` (o con
 `--screenshot`) il programma usa il driver video `dummy` e il renderer

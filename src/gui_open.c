@@ -24,7 +24,8 @@ bool gui_picker_result(const char *const *filelist, int filter, char **out,
     *out = NULL;
     if (!filelist) {
         if (err && err_size)
-            snprintf(err, err_size, "errore nella finestra di selezione");
+            snprintf(err, err_size, "errore nella finestra di selezione: %s",
+                     SDL_GetError());
         return false;
     }
     if (!filelist[0] || !*filelist[0])
@@ -77,17 +78,17 @@ static char *gui_absolute_path(const char *path)
     if (!w)
         return NULL;
     DWORD need = GetFullPathNameW(w, 0, NULL, NULL);
-    free(w);
-    if (need == 0)
+    if (need == 0) {
+        free(w);
         return NULL;
+    }
     wchar_t *full = xmalloc((size_t)need * sizeof(wchar_t));
-    w = gui_utf8_to_wide(path);
-    if (!w) {
+    DWORD got = GetFullPathNameW(w, need, full, NULL);
+    free(w);
+    if (got == 0 || got >= need) {
         free(full);
         return NULL;
     }
-    GetFullPathNameW(w, need, full, NULL);
-    free(w);
     char *utf8 = gui_wide_to_utf8(full);
     free(full);
     return utf8;
@@ -214,6 +215,28 @@ bool gui_ref_release(GuiRef *r)
     return last;
 }
 
+char *gui_find_git_root(const char *abs)
+{
+    if (!abs)
+        return NULL;
+    char *p = xstrdup(abs);
+    SDL_PathInfo info;
+    for (;;) {
+        char *git = gui_path_join(p, ".git");
+        bool found = SDL_GetPathInfo(git, &info);
+        free(git);
+        /* Il controllo viene fatto anche sulla radice: gui_parent_path()
+         * riporta false quando il risultato e' la radice, che puo' essere
+         * proprio il repository. */
+        if (found)
+            return p;
+        if (!gui_parent_path(p)) {
+            free(p);
+            return NULL;
+        }
+    }
+}
+
 char *gui_repo_root(const char *raw)
 {
     if (!raw)
@@ -247,27 +270,13 @@ char *gui_repo_root(const char *raw)
         if (slash)
             (void)gui_parent_path(abs);
     }
-    for (;;) {
-        char *git = gui_path_join(abs, ".git");
-        bool found = SDL_GetPathInfo(git, &info);
-        free(git);
-        if (found) {
-            free(original);
-            return abs;
-        }
-        if (!gui_parent_path(abs)) {
-            /* ultimo controllo sulla radice appena raggiunta */
-            char *git_root = gui_path_join(abs, ".git");
-            found = SDL_GetPathInfo(git_root, &info);
-            free(git_root);
-            if (found) {
-                free(original);
-                return abs;
-            }
-            /* Nessun repository: meglio mostrare all'utente il percorso che
-             * ha scelto, non la radice del volume raggiunta dalla risalita. */
-            free(abs);
-            return original;
-        }
+    char *found = gui_find_git_root(abs);
+    free(abs);
+    if (found) {
+        free(original);
+        return found;
     }
+    /* Nessun repository: meglio mostrare all'utente il percorso che ha
+     * scelto, non la radice del volume raggiunta dalla risalita. */
+    return original;
 }

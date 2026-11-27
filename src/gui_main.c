@@ -493,15 +493,22 @@ static char *run_start_screen(SDL_Window *win, SDL_Renderer *ren,
                     if (ev.key.key == SDLK_ESCAPE)
                         running = false;
                     else if (ev.key.key == SDLK_RETURN ||
-                             ev.key.key == SDLK_KP_ENTER || ev.key.key == SDLK_O)
+                             ev.key.key == SDLK_KP_ENTER || ev.key.key == SDLK_O) {
+                        st.message[0] = '\0';
                         picker_open(st.picker, win);
+                    }
                 } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
                            ev.button.button == SDL_BUTTON_LEFT) {
                     SDL_GetWindowSizeInPixels(win, w, h);
                     if (point_in_rect(start_button_rect(*w, *h), ev.button.x,
-                                      ev.button.y))
+                                      ev.button.y)) {
+                        st.message[0] = '\0';
                         picker_open(st.picker, win);
-                } else if (ev.type == SDL_EVENT_DROP_FILE && ev.drop.data) {
+                    }
+                } else if (ev.type == SDL_EVENT_DROP_FILE && ev.drop.data &&
+                           !chosen) {
+                    /* Uno solo dei percorsi consegnati in questo gruppo vince:
+                     * non sovrascrivere (ne' perdere) una scelta valida. */
                     chosen = gui_repo_root(ev.drop.data);
                     if (!chosen)
                         snprintf(st.message, sizeof st.message,
@@ -512,13 +519,13 @@ static char *run_start_screen(SDL_Window *win, SDL_Renderer *ren,
 
         char err[256] = "";
         char *picked = NULL;
-        if (picker_take(st.picker, &picked, err, sizeof err)) {
+        if (!chosen && picker_take(st.picker, &picked, err, sizeof err)) {
             chosen = gui_repo_root(picked);
             free(picked);
             if (!chosen)
                 snprintf(st.message, sizeof st.message,
                          "percorso selezionato non valido");
-        } else if (err[0]) {
+        } else if (!chosen && err[0]) {
             snprintf(st.message, sizeof st.message, "%s", err);
         }
 
@@ -551,7 +558,7 @@ static bool app_open_repo(Model *m, App *app, TTF_Font *font, const char *path)
         fprintf(stderr, "errore: %s\n", err);
         return false;
     }
-    char *owned = xstrdup(next.data.repo_path);
+    char *owned = xstrdup(path);
     model_free(m);
     *m = next;
     free(app->repo_owned);
@@ -764,11 +771,14 @@ static void app_select_branch(Model *m, App *app, size_t branch)
     app_resize(m, app);
 }
 
-/* Applica --filter e --select prima di aprire la finestra (usato anche dagli
- * screenshot headless). La selezione e' un nome di branch, oppure un hash
- * completo o un suo prefisso non ambiguo. */
-static bool app_prepare(Model *m, App *app, const Options *opt)
+/* Applica --filter e --select al modello appena caricato. La selezione e' un
+ * nome di branch, oppure un hash completo o un suo prefisso non ambiguo.
+ * In caso di errore scrive in err: in modalita' interattiva viene mostrato
+ * nella barra di stato invece di chiudere il programma. */
+static bool app_prepare(Model *m, App *app, const Options *opt,
+                        char *err, size_t err_size)
 {
+    err[0] = '\0';
     if (opt->filter) {
         if (strcmp(opt->filter, "local") == 0) {
             app_apply_filter(m, app, FILTER_LOCAL, NO_IDX);
@@ -776,13 +786,14 @@ static bool app_prepare(Model *m, App *app, const Options *opt)
             const char *name = opt->filter + 10;
             size_t bi = history_find_branch(&m->hist, name);
             if (bi == NO_IDX || m->hist.branches[bi].tip_pos == NO_IDX) {
-                fprintf(stderr, "filtro: branch '%s' non trovato\n", name);
+                snprintf(err, err_size, "filtro: branch '%s' non trovato", name);
                 return false;
             }
             app_apply_filter(m, app, FILTER_ANCESTORS, bi);
         } else {
-            fprintf(stderr, "filtro non valido: %s (local|ancestors:BRANCH)\n",
-                    opt->filter);
+            snprintf(err, err_size,
+                     "filtro non valido: %s (local|ancestors:BRANCH)",
+                     opt->filter);
             return false;
         }
     }
@@ -803,17 +814,17 @@ static bool app_prepare(Model *m, App *app, const Options *opt)
                     }
             }
             if (found != 1) {
-                fprintf(stderr,
-                        "selezione: '%s' non trovato o ambiguo (%zu)\n",
-                        opt->select, found);
+                snprintf(err, err_size,
+                         "selezione: '%s' non trovato o ambiguo (%zu)",
+                         opt->select, found);
                 return false;
             }
             app_select_commit(m, app, ci);
         }
         if (app->sel_active && !render_has_commit(&m->sc, app->sel_commit)) {
-            fprintf(stderr,
-                    "selezione: '%s' non visibile con il filtro richiesto\n",
-                    opt->select);
+            snprintf(err, err_size,
+                     "selezione: '%s' non visibile con il filtro richiesto",
+                     opt->select);
             return false;
         }
     }
@@ -1247,14 +1258,16 @@ int main(int argc, char **argv)
     App app;
     memset(&app, 0, sizeof app);
     char *repo_owned = NULL;
+    char *queued_root = NULL; /* ultimo drop: applicato a DROP_COMPLETE */
     char start_error[512] = "";
+    char prep_err[256] = "";
     bool model_ok = false;
     int rc = 0;
 
     /* In modalita' headless senza argomenti resta la directory corrente,
      * cosi' gli screenshot e i test non cambiano comportamento. */
     if (opt.repo)
-        repo_owned = xstrdup(opt.repo);
+        repo_owned = gui_repo_root(opt.repo);
     else if (headless)
         repo_owned = xstrdup(".");
     else
@@ -1295,9 +1308,15 @@ int main(int argc, char **argv)
     update_label_widths(&m.sc, font);
     SDL_GetWindowSizeInPixels(win, &app.win_w, &app.win_h);
     app_resize(&m, &app);
-    if (!app_prepare(&m, &app, &opt)) {
-        rc = 2;
-        goto cleanup;
+    if (!app_prepare(&m, &app, &opt, prep_err, sizeof prep_err)) {
+        if (headless) {
+            fprintf(stderr, "%s\n", prep_err);
+            rc = 2;
+            goto cleanup;
+        }
+        /* Con la schermata iniziale l'utente ha gia' scelto un repository:
+         * un --select/--filter non valido non deve chiudere la finestra. */
+        snprintf(app.notice, sizeof app.notice, "%.255s", prep_err);
     }
     printf("render: %zu commit, %zu corsie, %zu righe, %zu archi, %zu etichette "
            "(driver %s, renderer %s)\n",
@@ -1363,17 +1382,24 @@ int main(int argc, char **argv)
                     }
                 } else if (ev.type == SDL_EVENT_DROP_FILE && ev.drop.data) {
                     /* Un drop non e' un pan: interrompe un trascinamento
-                     * iniziato prima che SDL consegnasse il file. */
+                     * iniziato prima che SDL consegnasse il file. Piu' DROP_FILE
+                     * arrivano nello stesso gruppo: carica solo l'ultimo, a
+                     * DROP_COMPLETE, invece di fare un model_load per file. */
                     dragging = false;
                     moved = false;
                     char *root = gui_repo_root(ev.drop.data);
                     if (root) {
-                        app_open_repo(&m, &app, font, root);
-                        free(root);
+                        free(queued_root);
+                        queued_root = root;
                     }
                 } else if (ev.type == SDL_EVENT_DROP_COMPLETE) {
                     dragging = false;
                     moved = false;
+                    if (queued_root) {
+                        app_open_repo(&m, &app, font, queued_root);
+                        free(queued_root);
+                        queued_root = NULL;
+                    }
                 } else if (ev.type == SDL_EVENT_MOUSE_WHEEL) {
                     if (SDL_GetModState() & SDL_KMOD_CTRL) {
                         app.view.zoom *= (ev.wheel.y > 0) ? 1.1 : 1 / 1.1;
@@ -1419,6 +1445,7 @@ cleanup:
         model_free(&m);
     free(app.repo_owned);
     free(repo_owned);
+    free(queued_root);
     if (font)
         TTF_CloseFont(font);
     TTF_Quit();

@@ -14,8 +14,9 @@
 /* Copia il primo percorso restituito da SDL_ShowOpenFolderDialog().
  * Il terzo argomento di SDL_DialogFileCallback e' l'indice del filtro, NON
  * il numero di file: per la finestra cartelle va ignorato.
- * Restituisce true solo se ha prodotto *out; in caso di errore di SDL scrive
- * un messaggio in err. filelist terminated by NULL -> selezione annullata. */
+ * Restituisce true solo se ha prodotto *out. filelist == NULL significa
+ * errore di SDL (messaggio in err); filelist[0] == NULL significa annullamento
+ * (ne' output ne' errore). */
 bool gui_picker_result(const char *const *filelist, int filter, char **out,
                        char *err, size_t err_size);
 
@@ -24,6 +25,12 @@ bool gui_picker_result(const char *const *filelist, int filter, char **out,
  * directory). Se non trova un repository restituisce il percorso assoluto
  * iniziale, lasciando a gitdata_load() l'errore. */
 char *gui_repo_root(const char *raw);
+
+/* Risale da un percorso assoluto gia' normalizzato e restituisce (da liberare
+ * con free) la prima cartella che contiene .git, controllando anche la radice
+ * del volume. Restituisce NULL se non c'e' alcun .git. Usata sia da
+ * gui_repo_root() sia dai test, per non duplicare la logica di risalita. */
+char *gui_find_git_root(const char *abs);
 
 /* Toglie l'ultimo componente, preservando radici drive, UNC normali e UNC
  * estese (\\?\UNC\server\share). Riporta false quando il risultato e' la

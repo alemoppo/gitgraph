@@ -149,25 +149,14 @@ static bool temp_dir_utf8(char *out, size_t cap)
 }
 
 /* true se qualche antenato contiene .git: in quel caso il test del percorso
- * "senza alcun repo" non e' deterministico e va saltato. */
+ * "senza alcun repo" non e' deterministico e va saltato. Usa la stessa
+ * risalita di gui_repo_root, compreso il controllo sulla radice. */
 static bool has_git_ancestor(const char *path)
 {
-    char p[MAX_PATH], g[MAX_PATH];
-    if (!absolute(p, sizeof p, path))
-        return false;
-    for (;;) {
-        snprintf(g, sizeof g, "%.200s\\.git", p);
-        wchar_t *wg = wide(g);
-        bool found = false;
-        if (wg) {
-            found = GetFileAttributesW(wg) != INVALID_FILE_ATTRIBUTES;
-            free(wg);
-        }
-        if (found)
-            return true;
-        if (!gui_parent_path(p))
-            return false;
-    }
+    char *root = gui_find_git_root(path);
+    bool found = root != NULL;
+    free(root);
+    return found;
 }
 
 /* Confronta il risultato con un percorso atteso dopo averlo reso assoluto:
@@ -244,6 +233,15 @@ static void test_parent_paths(void)
     strcpy(p, "\\\\?\\C:\\a");
     CHECK(!gui_parent_path(p) && strcmp(p, "\\\\?\\C:\\") == 0,
           "radice drive estesa: %s", p);
+
+    strcpy(p, "C:\\a\\b\\");
+    CHECK(gui_parent_path(p) && strcmp(p, "C:\\a") == 0,
+          "separatore finale: %s", p);
+
+    /* Prefisso UNC esteso senza condivisione: non inventare una radice. */
+    strcpy(p, "\\\\?\\UNC\\server");
+    CHECK(!gui_parent_path(p) && strcmp(p, "\\\\?\\UNC\\server") == 0,
+          "UNC estesa incompleta: %s", p);
 
     strcpy(p, "a\\b");
     CHECK(gui_parent_path(p) && strcmp(p, "a") == 0, "padre relativo: %s", p);
@@ -396,21 +394,19 @@ int main(int argc, char **argv)
     check_root(got, uni, "Unicode");
     free(got);
 
-    /* Nessun repository: la risalita deve fermarsi a un antenato che ne
-     * abbia uno (qui la root dei sorgenti), o alla radice del volume. */
-    char empty[MAX_PATH], norm_empty[MAX_PATH], gitup[MAX_PATH];
+    /* Una cartella sotto l'albero di sorgenti: se c'e' un .git in un antenato
+     * la risalita lo trova, altrimenti resta il percorso scelto. */
+    char empty[MAX_PATH], norm_empty[MAX_PATH];
     snprintf(empty, sizeof empty, "%.200s\\senza_repo", base);
     CHECK(make_dir(empty), "creazione cartella senza repo");
     CHECK(absolute(norm_empty, sizeof norm_empty, empty), "assoluto senza repo");
+    char *expected = gui_find_git_root(base);
     got = gui_repo_root(empty);
     CHECK(got && strchr(got, ':') && strchr(got, '\\'),
           "percorso senza repo non assoluto: %s", got ? got : "(null)");
-    if (got && strlen(got) <= strlen(norm_empty))
-        CHECK(strncmp(got, norm_empty, strlen(got)) == 0,
-              "risalita fuori dal percorso: %s", got);
-    snprintf(gitup, sizeof gitup, "%.200s\\.git", got ? got : "");
-    CHECK(GetFileAttributesA(gitup) != INVALID_FILE_ATTRIBUTES,
-          "risalita senza .git: %s", got ? got : "(null)");
+    check_root(got, expected ? expected : norm_empty,
+               expected ? "risalita a .git antenato" : "nessun .git antenato");
+    free(expected);
     free(got);
 
     /* Fuori da qualsiasi repository: meglio restituire il percorso scelto

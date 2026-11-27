@@ -257,7 +257,8 @@ if(GG_GUI_OK)
     # annullamento, errore, .git file/directory, spazi, Unicode, radice.
     add_test(NAME gui_open COMMAND test_gui_open
              "${CMAKE_CURRENT_BINARY_DIR}" "${GG_TEST_REPO}")
-    set_tests_properties(gui_open PROPERTIES FIXTURES_REQUIRED testrepo)
+    set_tests_properties(gui_open PROPERTIES FIXTURES_REQUIRED testrepo
+                                          TIMEOUT 60)
 
     # Disegno senza finestra (driver video "dummy"): disegna due fotogrammi,
     # salva un BMP e verifica che la scena sia stata costruita (riga "render:").
@@ -282,12 +283,23 @@ if(GG_GUI_OK)
                          TIMEOUT 120)
 
     # Un percorso non valido passato a CLI deve essere un errore, non una
-    # schermata iniziale silenziosa (che in headless non ha senso).
+    # schermata iniziale silenziosa (che in headless non ha senso). Va messo
+    # fuori dall'albero dei sorgenti: la CLI risale fino al primo .git, quindi
+    # un percorso finto sotto build/ aprirebbe legittimamente questo progetto.
+    string(REGEX MATCH "^[A-Za-z]:" GG_TEST_DRIVE "${CMAKE_CURRENT_BINARY_DIR}")
+    if(NOT GG_TEST_DRIVE)
+        set(GG_TEST_DRIVE "$ENV{SystemDrive}")
+    endif()
+    if(NOT GG_TEST_DRIVE)
+        set(GG_TEST_DRIVE "C:")
+    endif()
     add_test(NAME gui_headless_bad_repo
              COMMAND gitgraph --headless
-                     "${CMAKE_CURRENT_BINARY_DIR}/repo_inesistente_gui")
+                     "${GG_TEST_DRIVE}\\repo_inesistente_gui_test")
+    # PASS_REGULAR_EXPRESSION verifica il messaggio concreto: WILL_FAIL
+    # accetterebbe anche un crash o un SDL_Init fallito.
     set_tests_properties(gui_headless_bad_repo PROPERTIES
-                         WILL_FAIL TRUE
+                         PASS_REGULAR_EXPRESSION "errore:"
                          TIMEOUT 120)
 
     message(STATUS "GUI SDL3 abilitata: target gitgraph (eseguibile in build/gitgraph.exe)")
