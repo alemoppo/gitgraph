@@ -219,8 +219,19 @@ if(GG_BUILD_GUI)
 endif()
 
 if(GG_GUI_OK)
-    add_executable(gitgraph src/gui_main.c)
+    # gui_open.c contiene i servizi di apertura (callback del selettore e
+    # normalizzazione dei percorsi) ed e' compilato sia nella GUI sia nel test
+    # headless, cosi' le correzioni restano coperte senza aprire finestre.
+    add_executable(gitgraph src/gui_main.c src/gui_open.c)
     target_link_libraries(gitgraph PRIVATE gg_core SDL3::SDL3 SDL3_ttf::SDL3_ttf)
+
+    add_executable(test_gui_open tests/test_gui_open.c src/gui_open.c)
+    target_link_libraries(test_gui_open PRIVATE gg_core SDL3::SDL3)
+    if(MSVC)
+        target_compile_options(test_gui_open PRIVATE /W4 /utf-8)
+    else()
+        target_compile_options(test_gui_open PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
     if(MSVC)
         target_compile_options(gitgraph PRIVATE /W4 /utf-8)
     else()
@@ -241,6 +252,12 @@ if(GG_GUI_OK)
                     "$<TARGET_FILE_DIR:gitgraph>"
             COMMAND_EXPAND_LISTS)
     endif()
+
+    # Callback del selettore e normalizzazione dei percorsi: filter = -1,
+    # annullamento, errore, .git file/directory, spazi, Unicode, radice.
+    add_test(NAME gui_open COMMAND test_gui_open
+             "${CMAKE_CURRENT_BINARY_DIR}" "${GG_TEST_REPO}")
+    set_tests_properties(gui_open PROPERTIES FIXTURES_REQUIRED testrepo)
 
     # Disegno senza finestra (driver video "dummy"): disegna due fotogrammi,
     # salva un BMP e verifica che la scena sia stata costruita (riga "render:").

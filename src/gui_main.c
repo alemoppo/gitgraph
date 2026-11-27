@@ -24,6 +24,7 @@
  */
 #include "config.h"
 #include "gitdata.h"
+#include "gui_open.h"
 #include "history.h"
 #include "layout.h"
 #include "render.h"
@@ -36,10 +37,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifdef _WIN32
-#include <windows.h>
-#endif
 
 /* Passo base in pixel di una corsia e di una riga, a zoom 1. */
 #define LANE_W 22.0f
@@ -110,23 +107,26 @@ typedef struct {
 } App;
 
 /* Il dialogo di SDL e' asincrono e il callback puo' arrivare da un altro
- * thread: qui viene solo copiato il risultato sotto mutex, senza toccare la
- * finestra ne' lo stato della GUI. */
+ * thread. Il contesto vive in heap ed e' contato: un riferimento per la
+ * schermata e uno per ogni dialogo pendente, cosi' il mutex non viene
+ * distrutto finche' il callback non ha finito di usarlo. */
 typedef struct {
     SDL_Mutex *lock;
     char *path;
     char error[256];
+    int refs;
     bool ready;
     bool busy;
 } Picker;
 
 typedef struct {
-    Picker picker;
+    Picker *picker;
     char message[512];
 } StartState;
 
 /* app_open_repo() e' definita prima di questi servizi: dichiararli qui evita
  * di dover spostare il blocco dell'apertura in fondo al file. */
+static void picker_release(Picker *p);
 static bool model_load(Model *m, const char *repo, char *err, size_t err_size);
 static void model_free(Model *m);
 static void app_clear_selection(App *app);
@@ -318,150 +318,51 @@ static void update_label_widths(Render *sc, TTF_Font *font)
  * viene scritto dentro la cartella aperta.
  * -------------------------------------------------------------------------*/
 
-static char *gui_path_join(const char *dir, const char *name)
-{
-    size_t a = strlen(dir), b = strlen(name);
-    bool sep = a > 0 && (dir[a - 1] == '/' || dir[a - 1] == '\\');
-    char *p = xmalloc(a + (sep ? 0 : 1) + b + 1);
-    memcpy(p, dir, a);
-    if (!sep)
-        p[a++] = '\\';
-    memcpy(p + a, name, b + 1);
-    return p;
-}
-
-static wchar_t *gui_utf8_to_wide(const char *s)
-{
-    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
-    if (n <= 0)
-        return NULL;
-    wchar_t *w = xmalloc((size_t)n * sizeof(wchar_t));
-    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n) <= 0) {
-        free(w);
-        return NULL;
-    }
-    return w;
-}
-
-static char *gui_wide_to_utf8(const wchar_t *w)
-{
-    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
-    if (n <= 0)
-        return NULL;
-    char *s = xmalloc((size_t)n);
-    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, s, n, NULL, NULL) <= 0) {
-        free(s);
-        return NULL;
-    }
-    return s;
-}
-
-static char *gui_absolute_path(const char *path)
-{
-    wchar_t *w = gui_utf8_to_wide(path);
-    if (!w)
-        return NULL;
-    DWORD need = GetFullPathNameW(w, 0, NULL, NULL);
-    free(w);
-    if (need == 0)
-        return NULL;
-    wchar_t *full = xmalloc((size_t)need * sizeof(wchar_t));
-    w = gui_utf8_to_wide(path);
-    if (!w) {
-        free(full);
-        return NULL;
-    }
-    GetFullPathNameW(w, need, full, NULL);
-    free(w);
-    char *utf8 = gui_wide_to_utf8(full);
-    free(full);
-    return utf8;
-}
-
-/* Il drop puo' arrivare con virgolette, spazi o con un file/sottocartella:
- * risaliamo fino alla cartella che contiene .git. Se non la troviamo,
- * restituiamo il percorso assoluto e lasciamo a gitdata_load l'errore chiaro. */
-static char *gui_repo_root(const char *raw)
-{
-    if (!raw)
-        return NULL;
-    while (*raw == ' ' || *raw == '\t' || *raw == '"')
-        raw++;
-    size_t n = strlen(raw);
-    while (n > 0 && (raw[n - 1] == ' ' || raw[n - 1] == '\t' ||
-                     raw[n - 1] == '"'))
-        n--;
-    if (n == 0)
-        return NULL;
-
-    char *trimmed = xstrndup(raw, n);
-    char *abs = gui_absolute_path(trimmed);
-    free(trimmed);
-    if (!abs)
-        return NULL;
-
-    SDL_PathInfo info;
-    if (SDL_GetPathInfo(abs, &info) && info.type == SDL_PATHTYPE_FILE) {
-        char *slash = strrchr(abs, '\\');
-        char *slash_fwd = strrchr(abs, '/');
-        if (slash_fwd && (!slash || slash_fwd > slash))
-            slash = slash_fwd;
-        if (slash)
-            *slash = '\0';
-    }
-    for (;;) {
-        char *git = gui_path_join(abs, ".git");
-        bool found = SDL_GetPathInfo(git, &info);
-        free(git);
-        if (found)
-            return abs;
-        char *slash = strrchr(abs, '\\');
-        char *slash_fwd = strrchr(abs, '/');
-        if (slash_fwd && (!slash || slash_fwd > slash))
-            slash = slash_fwd;
-        if (!slash)
-            break;
-        *slash = '\0';
-        if (*abs == '\0')
-            break;
-    }
-    return abs;
-}
-
 static void SDLCALL picker_done(void *userdata, const char *const *files,
-                                int nfiles)
+                                int filter)
 {
     Picker *p = userdata;
     char *copy = NULL;
-    if (files && nfiles > 0 && files[0] && *files[0])
-        copy = xstrdup(files[0]);
+    char err[256] = "";
+    bool got = gui_picker_result(files, filter, &copy, err, sizeof err);
     SDL_LockMutex(p->lock);
     p->busy = false;
     free(p->path);
     p->path = copy;
-    p->ready = copy != NULL;
-    if (!files)
-        snprintf(p->error, sizeof p->error, "errore nella finestra di selezione");
+    p->ready = got;
+    if (err[0])
+        snprintf(p->error, sizeof p->error, "%.255s", err);
     SDL_UnlockMutex(p->lock);
+    /* Rilascia il riferimento del dialogo: se la schermata e' gia' uscita,
+     * questo e' l'ultimo riferimento e viene liberato tutto (dopo unlock). */
+    picker_release(p);
 }
 
-static bool picker_init(Picker *p)
+static Picker *picker_new(void)
 {
-    memset(p, 0, sizeof *p);
+    Picker *p = xcalloc(1, sizeof *p);
     p->lock = SDL_CreateMutex();
-    return p->lock != NULL;
+    if (!p->lock) {
+        free(p);
+        return NULL;
+    }
+    p->refs = 1; /* riferimento della schermata */
+    return p;
 }
 
-static void picker_free(Picker *p)
+/* Rilascia un riferimento. Se era l'ultimo, distrugge tutto: il callback
+ * asincrono ha il suo riferimento e non puo' quindi arrivare dopo. */
+static void picker_release(Picker *p)
 {
-    if (!p->lock)
-        return;
+    bool last;
     SDL_LockMutex(p->lock);
-    free(p->path);
-    p->path = NULL;
+    last = --p->refs == 0;
     SDL_UnlockMutex(p->lock);
+    if (!last)
+        return;
+    free(p->path);
     SDL_DestroyMutex(p->lock);
-    p->lock = NULL;
+    free(p);
 }
 
 static void picker_open(Picker *p, SDL_Window *win)
@@ -471,6 +372,7 @@ static void picker_open(Picker *p, SDL_Window *win)
     if (!p->busy) {
         p->busy = true;
         p->error[0] = '\0';
+        p->refs++; /* riferimento del dialogo, rilasciato dal callback */
         open = true;
     }
     SDL_UnlockMutex(p->lock);
@@ -564,8 +466,9 @@ static char *run_start_screen(SDL_Window *win, SDL_Renderer *ren,
     StartState st;
     memset(&st, 0, sizeof st);
     if (initial_message)
-        snprintf(st.message, sizeof st.message, "%s", initial_message);
-    if (!picker_init(&st.picker)) {
+        snprintf(st.message, sizeof st.message, "%.511s", initial_message);
+    st.picker = picker_new();
+    if (!st.picker) {
         fprintf(stderr, "mutex del selettore: %s\n", SDL_GetError());
         return NULL;
     }
@@ -586,13 +489,13 @@ static char *run_start_screen(SDL_Window *win, SDL_Renderer *ren,
                         running = false;
                     else if (ev.key.key == SDLK_RETURN ||
                              ev.key.key == SDLK_KP_ENTER || ev.key.key == SDLK_O)
-                        picker_open(&st.picker, win);
+                        picker_open(st.picker, win);
                 } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
                            ev.button.button == SDL_BUTTON_LEFT) {
                     SDL_GetWindowSizeInPixels(win, w, h);
                     if (point_in_rect(start_button_rect(*w, *h), ev.button.x,
                                       ev.button.y))
-                        picker_open(&st.picker, win);
+                        picker_open(st.picker, win);
                 } else if (ev.type == SDL_EVENT_DROP_FILE && ev.drop.data) {
                     chosen = gui_repo_root(ev.drop.data);
                     if (!chosen)
@@ -604,7 +507,7 @@ static char *run_start_screen(SDL_Window *win, SDL_Renderer *ren,
 
         char err[256] = "";
         char *picked = NULL;
-        if (picker_take(&st.picker, &picked, err, sizeof err)) {
+        if (picker_take(st.picker, &picked, err, sizeof err)) {
             chosen = gui_repo_root(picked);
             free(picked);
             if (!chosen)
@@ -617,14 +520,14 @@ static char *run_start_screen(SDL_Window *win, SDL_Renderer *ren,
         if (running && !chosen) {
             SDL_GetWindowSizeInPixels(win, w, h);
             bool busy = false;
-            SDL_LockMutex(st.picker.lock);
-            busy = st.picker.busy;
-            SDL_UnlockMutex(st.picker.lock);
+            SDL_LockMutex(st.picker->lock);
+            busy = st.picker->busy;
+            SDL_UnlockMutex(st.picker->lock);
             draw_start_screen(ren, font, *w, *h, st.message, busy);
             SDL_RenderPresent(ren);
         }
     }
-    picker_free(&st.picker);
+    picker_release(st.picker);
     if (!running) {
         free(chosen);
         return NULL;
@@ -802,7 +705,7 @@ static bool app_reload(Model *m, App *app)
     char keep[256] = "";
     FilterKind kind = app->filter;
     if (kind == FILTER_ANCESTORS && app->filter_branch < m->hist.branch_count)
-        snprintf(keep, sizeof keep, "%s",
+        snprintf(keep, sizeof keep, "%.255s",
                  m->hist.branches[app->filter_branch].name);
     app_clear_selection(app);
     model_free(m);
@@ -825,6 +728,7 @@ static bool app_reload(Model *m, App *app)
         }
     }
     scene_rebuild(m, app);
+    app->notice[0] = '\0'; /* un errore di drop precedente non e' piu' attuale */
     return true;
 }
 
@@ -1453,11 +1357,18 @@ int main(int argc, char **argv)
                         handle_key(&ev.key, &m, &app, &running);
                     }
                 } else if (ev.type == SDL_EVENT_DROP_FILE && ev.drop.data) {
+                    /* Un drop non e' un pan: interrompe un trascinamento
+                     * iniziato prima che SDL consegnasse il file. */
+                    dragging = false;
+                    moved = false;
                     char *root = gui_repo_root(ev.drop.data);
                     if (root) {
                         app_open_repo(&m, &app, font, root);
                         free(root);
                     }
+                } else if (ev.type == SDL_EVENT_DROP_COMPLETE) {
+                    dragging = false;
+                    moved = false;
                 } else if (ev.type == SDL_EVENT_MOUSE_WHEEL) {
                     if (SDL_GetModState() & SDL_KMOD_CTRL) {
                         app.view.zoom *= (ev.wheel.y > 0) ? 1.1 : 1 / 1.1;

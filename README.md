@@ -482,7 +482,7 @@ screenshot headless, ma funzionano anche con la finestra.
 
     ctest --test-dir build --output-on-failure
 
-Diciotto test senza finestra (15 se la GUI non e' compilata):
+Diciannove test senza finestra (15 se la GUI non e' compilata):
 
 1. `make_test_repo` genera il repository di prova e un secondo repository con
    un branch e un tag dal nome oltre 512 byte (la fixture rimuove prima i soli
@@ -614,12 +614,17 @@ Diciotto test senza finestra (15 se la GUI non e' compilata):
     (`<build>/gui_headless.bmp`) ed esce: verifica che la scena si costruisca e
     si disegni senza finestra (la riga `render: ...` stampata dall'eseguibile
     e' il criterio di passaggio);
- 14. `gui_headless_default_cwd` (solo se la GUI e' compilata) verifica che in
-     modalita' headless senza argomenti la directory corrente resti il
-     repository di prova, come prima dell'aggiunta della schermata iniziale;
- 15. `gui_headless_bad_repo` (solo se la GUI e' compilata) verifica che un
-     percorso inesistente passato a CLI faccia uscire con errore invece di
-     aprire la schermata iniziale.
+14. `gui_open` (solo se la GUI e' compilata) testa senza finestra il callback
+    del selettore (terzo argomento `-1`, annullamento ed errore) e la
+    normalizzazione dei percorsi: repository normale, sottocartella, file
+    interno, `.git` come file (worktree), spazi, Unicode, virgolette esterne
+    e radice del volume;
+15. `gui_headless_default_cwd` (solo se la GUI e' compilata) verifica che in
+    modalita' headless senza argomenti la directory corrente resti il
+    repository di prova, come prima dell'aggiunta della schermata iniziale;
+16. `gui_headless_bad_repo` (solo se la GUI e' compilata) verifica che un
+    percorso inesistente passato a CLI faccia uscire con errore invece di
+    aprire la schermata iniziale.
 
 I repository di scala sono sintetici e deterministici: `tests/make_scale_repo.c`
 genera su stdout uno stream per `git fast-import` (commit su `main`, un

@@ -1,0 +1,280 @@
+/* test_gui_open.c - servizi SDL3 di apertura repository, senza finestra.
+ *
+ * Copre due punti segnalati nella review del commit che ha introdotto CLI,
+ * selettore di cartelle e drag&drop:
+ *   - il terzo argomento di SDL_DialogFileCallback e' l'indice del filtro,
+ *     non il numero di file (qui passiamo -1 con una selezione valida);
+ *   - gui_repo_root() deve risalire fino a .git senza alterare spazi,
+ *     percorsi Unicode, separatori finali e radici dei volumi.
+ */
+#include "gui_open.h"
+#include "util.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <windows.h>
+
+static int g_pass;
+static int g_fail;
+
+#define CHECK(cond, ...)                                                       \
+    do {                                                                       \
+        if (cond) {                                                            \
+            g_pass++;                                                          \
+        } else {                                                               \
+            g_fail++;                                                          \
+            printf("FALLITO %s:%d: ", __FILE__, __LINE__);                     \
+            printf(__VA_ARGS__);                                               \
+            printf("\n");                                                      \
+        }                                                                      \
+    } while (0)
+
+static wchar_t *wide(const char *s)
+{
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (n <= 0)
+        return NULL;
+    wchar_t *w = xmalloc((size_t)n * sizeof *w);
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n) <= 0) {
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+
+static bool make_dir(const char *path)
+{
+    wchar_t *w = wide(path);
+    if (!w)
+        return false;
+    bool ok = CreateDirectoryW(w, NULL) != 0 ||
+              GetLastError() == ERROR_ALREADY_EXISTS;
+    free(w);
+    return ok;
+}
+
+static bool make_file(const char *path, const char *text)
+{
+    wchar_t *w = wide(path);
+    if (!w)
+        return false;
+    HANDLE h = CreateFileW(w, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    free(w);
+    if (h == INVALID_HANDLE_VALUE)
+        return false;
+    DWORD written = 0;
+    if (text)
+        WriteFile(h, text, (DWORD)strlen(text), &written, NULL);
+    CloseHandle(h);
+    return true;
+}
+
+static bool path_join(char *out, size_t cap, const char *a, const char *b)
+{
+    int n = snprintf(out, cap, "%s\\%s", a, b);
+    return n > 0 && (size_t)n < cap;
+}
+
+static void remove_tree(const char *path)
+{
+    wchar_t *w = wide(path);
+    if (!w)
+        return;
+    /* Rimuove solo alberi creati dal test sotto la directory di build. */
+    WIN32_FIND_DATAW fd;
+    char pattern[MAX_PATH];
+    snprintf(pattern, sizeof pattern, "%s\\*", path);
+    wchar_t *wp = wide(pattern);
+    HANDLE h = wp ? FindFirstFileW(wp, &fd) : INVALID_HANDLE_VALUE;
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L".."))
+                continue;
+            char child[MAX_PATH];
+            int n = WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1,
+                                        child, sizeof child, NULL, NULL);
+            if (n <= 0)
+                continue;
+            char full[MAX_PATH];
+            if (!path_join(full, sizeof full, path, child))
+                continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                remove_tree(full);
+            } else {
+                wchar_t *wf = wide(full);
+                if (wf) {
+                    DeleteFileW(wf);
+                    free(wf);
+                }
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    free(wp);
+    RemoveDirectoryW(w);
+    free(w);
+}
+
+static bool absolute(char *out, size_t cap, const char *path)
+{
+    wchar_t *w = wide(path);
+    if (!w)
+        return false;
+    wchar_t full[MAX_PATH];
+    DWORD n = GetFullPathNameW(w, MAX_PATH, full, NULL);
+    free(w);
+    if (n == 0 || n >= MAX_PATH)
+        return false;
+    return WideCharToMultiByte(CP_UTF8, 0, full, -1, out, (int)cap,
+                               NULL, NULL) > 0;
+}
+
+/* Confronta il risultato con un percorso atteso dopo averlo reso assoluto:
+ * i percorsi passati da CMake usano '/' e '\\' in modo misto. */
+static void check_root(const char *got, const char *expected, const char *what)
+{
+    char norm[MAX_PATH];
+    if (!absolute(norm, sizeof norm, expected)) {
+        CHECK(false, "%s: percorso atteso non normalizzabile", what);
+        return;
+    }
+    CHECK(got && strcmp(got, norm) == 0, "%s -> %s (atteso %s)",
+          what, got ? got : "(null)", norm);
+}
+
+static void test_picker_result(void)
+{
+    char *out = (char *)0x1;
+    char err[256] = "";
+    const char *sel[] = { "C:\\Un repo", NULL };
+
+    /* filter = -1: il vecchio codice con nfiles > 0 scartava la selezione. */
+    bool ok = gui_picker_result(sel, -1, &out, err, sizeof err);
+    CHECK(ok, "selezione con filter -1 rifiutata");
+    CHECK(out && strcmp(out, sel[0]) == 0, "percorso del callback errato");
+    free(out);
+
+    out = (char *)0x1;
+    err[0] = '\0';
+    const char *none[] = { NULL };
+    ok = gui_picker_result(none, -1, &out, err, sizeof err);
+    CHECK(!ok, "annullamento segnalato come selezione");
+    CHECK(out == NULL && err[0] == '\0', "annullamento: output o errore sporchi");
+
+    out = (char *)0x1;
+    err[0] = '\0';
+    ok = gui_picker_result(NULL, -1, &out, err, sizeof err);
+    CHECK(!ok, "errore SDL segnalato come selezione");
+    CHECK(out == NULL && err[0] != '\0', "errore SDL senza messaggio");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 3) {
+        fprintf(stderr, "uso: test_gui_open <build-dir> <repo-di-prova>\n");
+        return 2;
+    }
+    const char *build = argv[1];
+    const char *repo = argv[2];
+
+    test_picker_result();
+
+    char root[MAX_PATH], sub[MAX_PATH], file[MAX_PATH];
+    if (!absolute(root, sizeof root, repo)) {
+        printf("FALLITO: percorso assoluto non ottenibile\n");
+        return 2;
+    }
+    char *got = gui_repo_root(repo);
+    CHECK(got && strcmp(got, root) == 0, "repo normale: %s != %s",
+          got ? got : "(null)", root);
+    free(got);
+
+    /* Sottocartella e file interno devono risalire alla radice del repo. */
+    snprintf(sub, sizeof sub, "%.200s\\src", root);
+    CHECK(make_dir(sub), "creazione sottocartella");
+    got = gui_repo_root(sub);
+    CHECK(got && strcmp(got, root) == 0, "sottocartella -> %s",
+          got ? got : "(null)");
+    free(got);
+    snprintf(file, sizeof file, "%.200s\\src\\file.txt", root);
+    CHECK(make_file(file, "x"), "creazione file interno");
+    got = gui_repo_root(file);
+    CHECK(got && strcmp(got, root) == 0, "file interno -> %s",
+          got ? got : "(null)");
+    free(got);
+
+    char base[MAX_PATH];
+    snprintf(base, sizeof base, "%.200s\\gui_open_tmp", build);
+    remove_tree(base);
+    if (!make_dir(base)) {
+        printf("FALLITO: creazione directory temporanea\n");
+        return 2;
+    }
+
+    /* .git come file (worktree/submodule). */
+    char wt[MAX_PATH], wtgit[MAX_PATH];
+    snprintf(wt, sizeof wt, "%.200s\\worktree", base);
+    snprintf(wtgit, sizeof wtgit, "%.200s\\.git", wt);
+    CHECK(make_dir(wt) && make_file(wtgit, "gitdir: x\n"), "creazione worktree");
+    got = gui_repo_root(wtgit);
+    check_root(got, wt, ".git file");
+    free(got);
+
+    /* Spazi legittimi nel nome, anche con virgolette esterne. */
+    char sp[MAX_PATH], spgit[MAX_PATH], quoted[MAX_PATH];
+    snprintf(sp, sizeof sp, "%.200s\\repo con spazi", base);
+    snprintf(spgit, sizeof spgit, "%.200s\\.git", sp);
+    CHECK(make_dir(sp) && make_dir(spgit), "creazione repo con spazi");
+    got = gui_repo_root(sp);
+    check_root(got, sp, "spazi interni");
+    free(got);
+    snprintf(quoted, sizeof quoted, "\"%.200s\"", sp);
+    got = gui_repo_root(quoted);
+    check_root(got, sp, "percorso quotato");
+    free(got);
+
+    /* Unicode: sorgente ASCII, byte UTF-8 costruiti con escape. */
+    char uni[MAX_PATH], unigit[MAX_PATH];
+    snprintf(uni, sizeof uni, "%.200s\\caff\xC3\xA8", base);
+    snprintf(unigit, sizeof unigit, "%.200s\\.git", uni);
+    CHECK(make_dir(uni) && make_dir(unigit), "creazione repo Unicode");
+    got = gui_repo_root(uni);
+    check_root(got, uni, "Unicode");
+    free(got);
+
+    /* Nessun repository: la risalita deve fermarsi a un antenato che ne
+     * abbia uno (qui la root dei sorgenti), o alla radice del volume. */
+    char empty[MAX_PATH], norm_empty[MAX_PATH], gitup[MAX_PATH];
+    snprintf(empty, sizeof empty, "%.200s\\senza_repo", base);
+    CHECK(make_dir(empty), "creazione cartella senza repo");
+    CHECK(absolute(norm_empty, sizeof norm_empty, empty), "assoluto senza repo");
+    got = gui_repo_root(empty);
+    CHECK(got && strchr(got, ':') && strchr(got, '\\'),
+          "percorso senza repo non assoluto: %s", got ? got : "(null)");
+    if (got && strlen(got) <= strlen(norm_empty))
+        CHECK(strncmp(got, norm_empty, strlen(got)) == 0,
+              "risalita fuori dal percorso: %s", got);
+    snprintf(gitup, sizeof gitup, "%.200s\\.git", got ? got : "");
+    CHECK(GetFileAttributesA(gitup) != INVALID_FILE_ATTRIBUTES,
+          "risalita senza .git: %s", got ? got : "(null)");
+    free(got);
+
+    /* Radice del volume: non deve diventare "C:" (directory corrente del
+     * drive) ne' essere alterata dalla risalita. */
+    char drive[4] = { 'C', ':', '\\', '\0' };
+    if (getenv("SystemDrive") && strlen(getenv("SystemDrive")) >= 2) {
+        drive[0] = getenv("SystemDrive")[0];
+        drive[1] = ':';
+    }
+    got = gui_repo_root(drive);
+    CHECK(got && strcmp(got, drive) == 0, "radice del volume -> %s",
+          got ? got : "(null)");
+    free(got);
+
+    remove_tree(base);
+    printf("test_gui_open: %d passati, %d falliti\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}

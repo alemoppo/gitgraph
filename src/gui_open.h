@@ -1,0 +1,28 @@
+/* gui_open.h - servizi SDL3 per aprire un repository dalla GUI.
+ *
+ * Queste funzioni stanno fuori da gui_main.c per poter essere testate senza
+ * aprire una finestra: gui_picker_result() riproduce esattamente cio' che fa
+ * il callback del selettore di cartelle, e gui_repo_root() normalizza un
+ * percorso arrivato dal selettore o dal drag&drop.
+ */
+#ifndef GG_GUI_OPEN_H
+#define GG_GUI_OPEN_H
+
+#include <stdbool.h>
+#include <stddef.h>
+
+/* Copia il primo percorso restituito da SDL_ShowOpenFolderDialog().
+ * Il terzo argomento di SDL_DialogFileCallback e' l'indice del filtro, NON
+ * il numero di file: per la finestra cartelle va ignorato.
+ * Restituisce true solo se ha prodotto *out; in caso di errore di SDL scrive
+ * un messaggio in err. filelist terminated by NULL -> selezione annullata. */
+bool gui_picker_result(const char *const *filelist, int filter, char **out,
+                       char *err, size_t err_size);
+
+/* Rimuove eventuali virgolette esterne bilanciate, rende il percorso
+ * assoluto e risale fino alla prima cartella che contiene .git (file o
+ * directory). Se non trova un repository restituisce comunque il percorso
+ * assoluto, lasciando a gitdata_load() l'errore. */
+char *gui_repo_root(const char *raw);
+
+#endif /* GG_GUI_OPEN_H */
