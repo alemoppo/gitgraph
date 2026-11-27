@@ -91,6 +91,7 @@ add_executable(fake_git tests/fake_git.c)
 # (non da un parametro).
 set(GG_TEST_ROOT "${CMAKE_CURRENT_BINARY_DIR}/test-repos")
 set(GG_TEST_REPO "${GG_TEST_ROOT}/gitgraph_test_repo")
+set(GG_LONGREFS_REPO "${GG_TEST_ROOT}/longrefs")
 add_test(NAME make_test_repo
          COMMAND "${CMAKE_COMMAND}"
                  "-DGG_BUILD_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
@@ -101,7 +102,7 @@ set_tests_properties(make_test_repo PROPERTIES FIXTURES_SETUP testrepo)
 
 # Riceve anche il percorso del finto git.exe, per il test di sicurezza sulla
 # ricerca del programma.
-add_test(NAME core COMMAND test_core "${GG_TEST_REPO}" "$<TARGET_FILE:fake_git>")
+add_test(NAME core COMMAND test_core "${GG_TEST_REPO}" "$<TARGET_FILE:fake_git>" "${GG_LONGREFS_REPO}")
 set_tests_properties(core PROPERTIES FIXTURES_REQUIRED testrepo)
 
 # graph.cfg: sintassi, wildcard, validazione e uso end-to-end sul repo di prova

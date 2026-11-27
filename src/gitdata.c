@@ -648,6 +648,15 @@ static bool parse_commits(const StrBuf *raw, GitData *d, char *err, size_t err_s
     return true;
 }
 
+/* Confronto un prefisso su un campo delimitato da lunghezza: i nomi dei ref
+ * non vengono copiati in un array fisso, quindi devono essere esaminati con
+ * la loro lunghezza reale. */
+static bool ref_has_prefix(const char *name, size_t len, const char *prefix)
+{
+    size_t plen = strlen(prefix);
+    return len >= plen && memcmp(name, prefix, plen) == 0;
+}
+
 static bool parse_refs(const StrBuf *raw, GitData *d, char *err, size_t err_size)
 {
     /* Una riga per ref, campi separati da NUL:
@@ -678,10 +687,10 @@ static bool parse_refs(const StrBuf *raw, GitData *d, char *err, size_t err_size
         }
         p = line_end < end ? line_end + 1 : end;
 
-        char refname[512] = {0};
-        if (!fields[0] || lens[0] == 0 || lens[0] >= sizeof refname)
+        const char *refname = fields[0];
+        size_t refname_len = lens[0];
+        if (!refname || refname_len == 0)
             continue;
-        memcpy(refname, fields[0], lens[0]);
 
         bool has_symref = fields[1] && lens[1] > 0;
         const char *objtype = fields[2] ? fields[2] : "";
@@ -693,20 +702,26 @@ static bool parse_refs(const StrBuf *raw, GitData *d, char *err, size_t err_size
 
         RefKind kind;
         const char *short_name = NULL;
-        if (strncmp(refname, "refs/heads/", 11) == 0) {
+        size_t short_len = 0;
+        if (ref_has_prefix(refname, refname_len, "refs/heads/")) {
             kind = REF_LOCAL_BRANCH;
             short_name = refname + 11;
-        } else if (strncmp(refname, "refs/remotes/", 13) == 0) {
+            short_len = refname_len - 11;
+        } else if (ref_has_prefix(refname, refname_len, "refs/remotes/")) {
             if (has_symref)
                 continue; /* es. origin/HEAD: riferimento simbolico */
             kind = REF_REMOTE_BRANCH;
             short_name = refname + 13;
-        } else if (strncmp(refname, "refs/tags/", 10) == 0) {
+            short_len = refname_len - 13;
+        } else if (ref_has_prefix(refname, refname_len, "refs/tags/")) {
             kind = REF_TAG;
             short_name = refname + 10;
+            short_len = refname_len - 10;
         } else {
             continue;
         }
+        if (short_len == 0)
+            continue;
         if (!objname || objname_len == 0 || !is_hex_hash(objname, objname_len))
             continue;
 
@@ -733,8 +748,8 @@ static bool parse_refs(const StrBuf *raw, GitData *d, char *err, size_t err_size
         }
         GitRef *r = &d->refs[d->ref_count++];
         memset(r, 0, sizeof *r);
-        r->name = xstrdup(short_name);
-        r->full_name = xstrdup(refname);
+        r->name = xstrndup(short_name, short_len);
+        r->full_name = xstrndup(refname, refname_len);
         r->target = xstrndup(target, target_len);
         r->kind = kind;
         r->is_head = false;

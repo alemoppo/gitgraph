@@ -42,3 +42,34 @@ if(NOT rc EQUAL 0)
             "output: ${out}\n"
             "errori: ${err}")
 endif()
+
+# Repository separato con un branch e un tag il cui nome supera 512 byte:
+# serve a verificare che parse_refs() non scarti silenziosamente i ref lunghi.
+# Lo teniamo fuori dalla fixture principale per non alterarne i conteggi.
+function(gg_git_or_fail)
+    execute_process(
+        COMMAND ${ARGN}
+        RESULT_VARIABLE rc
+        OUTPUT_VARIABLE out
+        ERROR_VARIABLE err)
+    if(NOT rc EQUAL 0)
+        message(FATAL_ERROR
+                "comando Git fallito (rc=${rc}): ${ARGN}\n"
+                "output: ${out}\n"
+                "errori: ${err}")
+    endif()
+endfunction()
+
+set(gg_longrefs "${GG_BUILD_ROOT}/test-repos/longrefs")
+file(REMOVE_RECURSE "${gg_longrefs}")
+file(MAKE_DIRECTORY "${gg_longrefs}")
+string(REPEAT "a" 100 long_seg)
+set(long_name
+    "${long_seg}/${long_seg}/${long_seg}/${long_seg}/${long_seg}/${long_seg}/end")
+
+gg_git_or_fail(git init -q -b main "${gg_longrefs}")
+gg_git_or_fail(git -C "${gg_longrefs}" config core.longpaths true)
+gg_git_or_fail(git -C "${gg_longrefs}" -c user.name=Test
+    -c user.email=test@example.com commit -q --allow-empty -m base)
+gg_git_or_fail(git -C "${gg_longrefs}" branch "${long_name}")
+gg_git_or_fail(git -C "${gg_longrefs}" tag "${long_name}")

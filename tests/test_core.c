@@ -80,6 +80,16 @@ static const GitRef *ref_named(const GitData *d, const char *name)
     return NULL;
 }
 
+static const GitRef *ref_kind_named(const GitData *d, RefKind kind,
+                                    const char *name)
+{
+    for (size_t i = 0; i < d->ref_count; i++) {
+        if (d->refs[i].kind == kind && strcmp(d->refs[i].name, name) == 0)
+            return &d->refs[i];
+    }
+    return NULL;
+}
+
 static const BranchNode *branch_named(const History *h, const char *name)
 {
     size_t i = history_find_branch(h, name);
@@ -1260,16 +1270,92 @@ static void test_optional_error_buffer(const char *repo_path)
     CHECK(err[0] != '\0', "messaggio d'errore mancante con buffer normale");
 }
 
+/* I nomi dei ref non hanno il limite artificiale di 512 byte che aveva
+ * parse_refs(): un branch e un tag lunghi devono arrivare fino a history e
+ * layout con nome completo e puntatore valido. */
+static void test_long_ref_names(const char *repo_path)
+{
+    if (!repo_path || !*repo_path) {
+        printf("saltato: repository con ref lunghi non fornito\n");
+        return;
+    }
+
+    char seg[101];
+    memset(seg, 'a', 100);
+    seg[100] = '\0';
+    char long_name[700];
+    snprintf(long_name, sizeof long_name,
+             "%s/%s/%s/%s/%s/%s/end", seg, seg, seg, seg, seg, seg);
+    CHECK(strlen(long_name) >= 512, "nome lungo non abbastanza esteso: %zu",
+          strlen(long_name));
+
+    char full_branch[730], full_tag[730];
+    snprintf(full_branch, sizeof full_branch, "refs/heads/%s", long_name);
+    snprintf(full_tag, sizeof full_tag, "refs/tags/%s", long_name);
+
+    GitData d;
+    char err[1024];
+    if (!gitdata_load(&d, repo_path, err, sizeof err)) {
+        CHECK(false, "caricamento del repository con ref lunghi fallito: %s", err);
+        return;
+    }
+
+    const GitRef *b = ref_kind_named(&d, REF_LOCAL_BRANCH, long_name);
+    const GitRef *t = ref_kind_named(&d, REF_TAG, long_name);
+    CHECK(b != NULL, "branch lungo assente da GitData.refs");
+    CHECK(t != NULL, "tag lungo assente da GitData.refs");
+    if (b) {
+        CHECK(strcmp(b->full_name, full_branch) == 0,
+              "branch lungo: full_name '%s'", b->full_name);
+        CHECK(b->target != NULL, "branch lungo senza target");
+    }
+    if (t) {
+        CHECK(strcmp(t->full_name, full_tag) == 0,
+              "tag lungo: full_name '%s'", t->full_name);
+        CHECK(t->target != NULL, "tag lungo senza target");
+    }
+
+    char **names = xmalloc((d.ref_count ? d.ref_count : 1) * sizeof(char *));
+    size_t n = 0;
+    for (size_t i = 0; i < d.ref_count; i++) {
+        if (d.refs[i].kind == REF_LOCAL_BRANCH)
+            names[n++] = d.refs[i].name;
+    }
+    GraphConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    config_set_implicit_trunk(&cfg, names, n);
+    free(names);
+
+    History hist;
+    if (history_build(&hist, &d, &cfg, err, sizeof err)) {
+        CHECK(history_find_branch(&hist, long_name) != (size_t)-1,
+              "branch lungo assente dal modello history");
+        Layout lay;
+        layout_build(&lay, &hist);
+        CHECK(lay.node_count == hist.branch_count,
+              "layout con ref lunghi: node_count %zu, atteso %zu",
+              lay.node_count, hist.branch_count);
+        CHECK(lay.rows > 0, "layout con ref lunghi: nessuna riga");
+        layout_free(&lay);
+        history_free(&hist);
+    } else {
+        CHECK(false, "history_build con ref lunghi fallita: %s", err);
+    }
+    config_free(&cfg);
+    gitdata_free(&d);
+}
+
 int main(int argc, char **argv)
 {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
 #endif
     if (argc < 2) {
-        fprintf(stderr, "uso: test_core <percorso-repo-di-test> [percorso-finto-git]\n");
+        fprintf(stderr, "uso: test_core <repo-test> [finto-git] [repo-ref-lunghi]\n");
         return 2;
     }
     const char *fake_git = (argc > 2) ? argv[2] : NULL;
+    const char *long_refs_repo = (argc > 3) ? argv[3] : NULL;
 
     GitData data;
     char err[1024];
@@ -1306,6 +1392,7 @@ int main(int argc, char **argv)
     test_path_candidate();
     test_path_utf8();
     test_git_lookup_safety(fake_git, argv[1]);
+    test_long_ref_names(long_refs_repo);
     test_implicit_trunk_helper();
 
     gitdata_free(&data);
