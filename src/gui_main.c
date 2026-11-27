@@ -112,9 +112,9 @@ typedef struct {
  * distrutto finche' il callback non ha finito di usarlo. */
 typedef struct {
     SDL_Mutex *lock;
+    GuiRef *refs; /* contatore condiviso: vedi gui_open.h */
     char *path;
     char error[256];
-    int refs;
     bool ready;
     bool busy;
 } Picker;
@@ -346,7 +346,12 @@ static Picker *picker_new(void)
         free(p);
         return NULL;
     }
-    p->refs = 1; /* riferimento della schermata */
+    p->refs = gui_ref_new(); /* riferimento della schermata */
+    if (!p->refs) {
+        SDL_DestroyMutex(p->lock);
+        free(p);
+        return NULL;
+    }
     return p;
 }
 
@@ -354,11 +359,7 @@ static Picker *picker_new(void)
  * asincrono ha il suo riferimento e non puo' quindi arrivare dopo. */
 static void picker_release(Picker *p)
 {
-    bool last;
-    SDL_LockMutex(p->lock);
-    last = --p->refs == 0;
-    SDL_UnlockMutex(p->lock);
-    if (!last)
+    if (!gui_ref_release(p->refs))
         return;
     free(p->path);
     SDL_DestroyMutex(p->lock);
@@ -372,7 +373,9 @@ static void picker_open(Picker *p, SDL_Window *win)
     if (!p->busy) {
         p->busy = true;
         p->error[0] = '\0';
-        p->refs++; /* riferimento del dialogo, rilasciato dal callback */
+        /* Sotto lo stesso lock: la schermata non puo' rilasciare il suo
+         * riferimento (e liberare p) tra il controllo e il retain. */
+        gui_ref_retain(p->refs);
         open = true;
     }
     SDL_UnlockMutex(p->lock);

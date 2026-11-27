@@ -171,6 +171,55 @@ static void test_picker_result(void)
     CHECK(out == NULL && err[0] != '\0', "errore SDL senza messaggio");
 }
 
+static void test_parent_paths(void)
+{
+    char p[MAX_PATH];
+
+    strcpy(p, "C:\\a\\b");
+    CHECK(gui_parent_path(p) && strcmp(p, "C:\\a") == 0, "padre drive: %s", p);
+    CHECK(!gui_parent_path(p) && strcmp(p, "C:\\") == 0, "radice drive: %s", p);
+
+    strcpy(p, "\\\\server\\share\\a\\b");
+    CHECK(gui_parent_path(p) && strcmp(p, "\\\\server\\share\\a") == 0,
+          "padre UNC: %s", p);
+    CHECK(!gui_parent_path(p) && strcmp(p, "\\\\server\\share") == 0,
+          "radice UNC: %s", p);
+
+    /* Il caso segnalato nella review: \\?\UNC\server\share non deve venire
+     * troncato a \\?\UNC durante la risalita. */
+    strcpy(p, "\\\\?\\UNC\\server\\share\\a\\b");
+    CHECK(gui_parent_path(p) && strcmp(p, "\\\\?\\UNC\\server\\share\\a") == 0,
+          "padre UNC estesa: %s", p);
+    CHECK(!gui_parent_path(p) && strcmp(p, "\\\\?\\UNC\\server\\share") == 0,
+          "radice UNC estesa: %s", p);
+
+    strcpy(p, "\\\\?\\C:\\a");
+    CHECK(!gui_parent_path(p) && strcmp(p, "\\\\?\\C:\\") == 0,
+          "radice drive estesa: %s", p);
+
+    strcpy(p, "a\\b");
+    CHECK(gui_parent_path(p) && strcmp(p, "a") == 0, "padre relativo: %s", p);
+    CHECK(!gui_parent_path(p), "radice relativa");
+}
+
+static void test_refcount(void)
+{
+    /* Schermata che esce mentre il dialogo e' ancora pendente. */
+    GuiRef *r = gui_ref_new();
+    CHECK(r != NULL, "gui_ref_new");
+    if (!r)
+        return;
+    gui_ref_retain(r); /* dialogo */
+    CHECK(!gui_ref_release(r), "rilascio schermata con dialogo pendente");
+    CHECK(gui_ref_release(r), "rilascio callback finale");
+
+    /* Ordine inverso: callback prima della chiusura della schermata. */
+    r = gui_ref_new();
+    gui_ref_retain(r);
+    CHECK(!gui_ref_release(r), "rilascio callback prima della schermata");
+    CHECK(gui_ref_release(r), "rilascio schermata finale");
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 3) {
@@ -181,6 +230,8 @@ int main(int argc, char **argv)
     const char *repo = argv[2];
 
     test_picker_result();
+    test_parent_paths();
+    test_refcount();
 
     char root[MAX_PATH], sub[MAX_PATH], file[MAX_PATH];
     if (!absolute(root, sizeof root, repo)) {
@@ -261,6 +312,20 @@ int main(int argc, char **argv)
     CHECK(GetFileAttributesA(gitup) != INVALID_FILE_ATTRIBUTES,
           "risalita senza .git: %s", got ? got : "(null)");
     free(got);
+
+    /* Fuori da qualsiasi repository: meglio restituire il percorso scelto
+     * che la radice del volume raggiunta risalendo. */
+    char tmpdir[MAX_PATH], outside[MAX_PATH];
+    DWORD dn = GetTempPathA(sizeof tmpdir, tmpdir);
+    if (dn > 0 && dn < sizeof tmpdir) {
+        snprintf(outside, sizeof outside, "%.180s\\gg_gui_open_no_repo", tmpdir);
+        remove_tree(outside);
+        CHECK(make_dir(outside), "creazione cartella fuori dal repo");
+        got = gui_repo_root(outside);
+        check_root(got, outside, "senza alcun repo");
+        free(got);
+        remove_tree(outside);
+    }
 
     /* Radice del volume: non deve diventare "C:" (directory corrente del
      * drive) ne' essere alterata dalla risalita. */

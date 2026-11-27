@@ -98,9 +98,28 @@ static bool is_sep(char c)
     return c == '\\' || c == '/';
 }
 
+static void trim_seps(char *p, size_t min)
+{
+    size_t n = strlen(p);
+    while (n > min && is_sep(p[n - 1]))
+        p[--n] = '\0';
+}
+
+/* Salta server e condivisione partendo da un indice dato. */
+static size_t unc_root_end(const char *p, size_t n, size_t k)
+{
+    while (k < n && !is_sep(p[k]))
+        k++;
+    if (k < n)
+        k++;
+    while (k < n && !is_sep(p[k]))
+        k++;
+    return k;
+}
+
 /* Toglie l'ultimo componente, preservando la radice del volume. Riporta
  * false quando p e' gia' la radice, dopo averla scritta in p. */
-static bool gui_parent(char *p)
+bool gui_parent_path(char *p)
 {
     size_t n = strlen(p);
     while (n > 1 && is_sep(p[n - 1]))
@@ -112,7 +131,8 @@ static bool gui_parent(char *p)
         return false;
     size_t slash = start - 1;
 
-    /* C:\... (o C:/...). La radice e' "C:\": non trasformarla in "C:". */
+    /* C:\... (o C:/...), anche nella forma estesa \\?\C\: la radice e'
+     * "C:\" / "\\?\C:\": non trasformarla in "C:" / "\\?\C:". */
     bool extended = n >= 4 && p[0] == '\\' && p[1] == '\\' &&
                     p[2] == '?' && p[3] == '\\';
     size_t drive = extended ? 4 : 0;
@@ -126,17 +146,25 @@ static bool gui_parent(char *p)
         return true;
     }
 
-    /* UNC \\server\share\...: la radice condivisa e' \\server\share. */
-    if (n >= 2 && p[0] == '\\' && p[1] == '\\') {
-        size_t k = 2;
-        while (k < n && !is_sep(p[k]))
-            k++;
-        if (k < n)
-            k++;
-        while (k < n && !is_sep(p[k]))
-            k++;
+    /* UNC estesa \\?\UNC\server\share: la radice e' \\?\UNC\server\share,
+     * non \\?\UNC (che non identifica alcuna condivisione). */
+    if (extended && n >= 8 && memcmp(p + 4, "UNC\\", 4) == 0) {
+        size_t k = unc_root_end(p, n, 8);
         if (slash <= k) {
             p[k] = '\0';
+            trim_seps(p, 8);
+            return false;
+        }
+        p[slash] = '\0';
+        return true;
+    }
+
+    /* UNC normale \\server\share\...: la radice condivisa e' \\server\share. */
+    if (n >= 2 && p[0] == '\\' && p[1] == '\\') {
+        size_t k = unc_root_end(p, n, 2);
+        if (slash <= k) {
+            p[k] = '\0';
+            trim_seps(p, 2);
             return false;
         }
         p[slash] = '\0';
@@ -145,6 +173,41 @@ static bool gui_parent(char *p)
 
     p[slash] = '\0';
     return *p != '\0';
+}
+
+struct GuiRef {
+    SDL_Mutex *lock;
+    int count;
+};
+
+GuiRef *gui_ref_new(void)
+{
+    SDL_Mutex *lock = SDL_CreateMutex();
+    if (!lock)
+        return NULL;
+    GuiRef *r = xcalloc(1, sizeof *r);
+    r->lock = lock;
+    r->count = 1; /* riferimento del creatore */
+    return r;
+}
+
+void gui_ref_retain(GuiRef *r)
+{
+    SDL_LockMutex(r->lock);
+    r->count++;
+    SDL_UnlockMutex(r->lock);
+}
+
+bool gui_ref_release(GuiRef *r)
+{
+    SDL_LockMutex(r->lock);
+    bool last = --r->count == 0;
+    SDL_UnlockMutex(r->lock);
+    if (last) {
+        SDL_DestroyMutex(r->lock);
+        free(r);
+    }
+    return last;
 }
 
 char *gui_repo_root(const char *raw)
@@ -168,29 +231,39 @@ char *gui_repo_root(const char *raw)
     if (!abs)
         return NULL;
 
+    char *original = xstrdup(abs);
     SDL_PathInfo info;
     if (SDL_GetPathInfo(abs, &info) && info.type == SDL_PATHTYPE_FILE) {
         char *slash = strrchr(abs, '\\');
         char *slash_fwd = strrchr(abs, '/');
         if (slash_fwd && (!slash || slash_fwd > slash))
             slash = slash_fwd;
-        /* Se il file e' alla radice, gui_parent() lascia abs su "C:\\": non
-         * interrompere, cosi' il controllo successivo esamina la radice. */
+        /* Se il file e' alla radice, gui_parent_path() lascia abs su "C:\\":
+         * non interrompere, cosi' il controllo successivo esamina la radice. */
         if (slash)
-            (void)gui_parent(abs);
+            (void)gui_parent_path(abs);
     }
     for (;;) {
         char *git = gui_path_join(abs, ".git");
         bool found = SDL_GetPathInfo(git, &info);
         free(git);
-        if (found)
+        if (found) {
+            free(original);
             return abs;
-        if (!gui_parent(abs)) {
-            /* ultimo controllo sulla radice del volume appena raggiunta */
+        }
+        if (!gui_parent_path(abs)) {
+            /* ultimo controllo sulla radice appena raggiunta */
             char *git_root = gui_path_join(abs, ".git");
             found = SDL_GetPathInfo(git_root, &info);
             free(git_root);
-            return abs;
+            if (found) {
+                free(original);
+                return abs;
+            }
+            /* Nessun repository: meglio mostrare all'utente il percorso che
+             * ha scelto, non la radice del volume raggiunta dalla risalita. */
+            free(abs);
+            return original;
         }
     }
 }

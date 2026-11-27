@@ -617,8 +617,9 @@ Diciannove test senza finestra (15 se la GUI non e' compilata):
 14. `gui_open` (solo se la GUI e' compilata) testa senza finestra il callback
     del selettore (terzo argomento `-1`, annullamento ed errore) e la
     normalizzazione dei percorsi: repository normale, sottocartella, file
-    interno, `.git` come file (worktree), spazi, Unicode, virgolette esterne
-    e radice del volume;
+    interno, `.git` come file (worktree), spazi, Unicode, virgolette esterne,
+    radice del volume, UNC normale/estesa e contatore di riferimenti del
+    selettore;
 15. `gui_headless_default_cwd` (solo se la GUI e' compilata) verifica che in
     modalita' headless senza argomenti la directory corrente resti il
     repository di prova, come prima dell'aggiunta della schermata iniziale;

@@ -21,8 +21,21 @@ bool gui_picker_result(const char *const *filelist, int filter, char **out,
 
 /* Rimuove eventuali virgolette esterne bilanciate, rende il percorso
  * assoluto e risale fino alla prima cartella che contiene .git (file o
- * directory). Se non trova un repository restituisce comunque il percorso
- * assoluto, lasciando a gitdata_load() l'errore. */
+ * directory). Se non trova un repository restituisce il percorso assoluto
+ * iniziale, lasciando a gitdata_load() l'errore. */
 char *gui_repo_root(const char *raw);
+
+/* Toglie l'ultimo componente, preservando radici drive, UNC normali e UNC
+ * estese (\\?\UNC\server\share). Riporta false quando p e' gia' la radice.
+ * Esportata per poter testare la risalita senza un filesystem. */
+bool gui_parent_path(char *p);
+
+/* Contatore di riferimenti con mutex: serve al selettore asincrono per non
+ * distruggere il proprio contesto finche' il callback SDL non e' terminato.
+ * release() restituisce true quando ha liberato l'oggetto. */
+typedef struct GuiRef GuiRef;
+GuiRef *gui_ref_new(void);
+void gui_ref_retain(GuiRef *r);
+bool gui_ref_release(GuiRef *r);
 
 #endif /* GG_GUI_OPEN_H */
