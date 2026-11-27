@@ -443,6 +443,20 @@ selezionare, Tab per il pannello, C per copiare l'hash, R/B/A/F5 per i filtri.
 Il disegno e' cullato sulle righe visibili, cosi' un repository grande resta
 scorrevole.
 
+Il repository non deve contenere ne' l'eseguibile ne' le DLL: e' un input.
+Avviando `gitgraph.exe` senza argomenti si apre una schermata iniziale con
+`Seleziona cartella` e con la possibilita' di trascinare una cartella sulla
+finestra. Con un argomento si apre direttamente il repository:
+
+    build/gitgraph "D:\Repositories\ProgettoA"
+
+Il percorso puo' essere anche una sottocartella o un file: si risale alla
+prima cartella che contiene `.git`. Se il carico fallisce, la schermata
+iniziale mostra l'errore e permette di riprovare (in modalita' headless,
+invece, l'errore termina il programma). Durante il disegno, un altro
+repository trascinato sulla finestra sostituisce quello aperto; `F5`
+ricarica sempre quello corrente.
+
 La finestra e' facoltativa per la verifica: con `--headless` (o con
 `--screenshot`) il programma usa il driver video `dummy` e il renderer
 software, cosi' disegna senza aprire nulla:
@@ -468,7 +482,7 @@ screenshot headless, ma funzionano anche con la finestra.
 
     ctest --test-dir build --output-on-failure
 
-Sedici test senza finestra (15 se la GUI non e' compilata):
+Diciotto test senza finestra (15 se la GUI non e' compilata):
 
 1. `make_test_repo` genera il repository di prova e un secondo repository con
    un branch e un tag dal nome oltre 512 byte (la fixture rimuove prima i soli
@@ -599,7 +613,13 @@ Sedici test senza finestra (15 se la GUI non e' compilata):
     modalita' headless (driver video `dummy`, renderer software), salva un BMP
     (`<build>/gui_headless.bmp`) ed esce: verifica che la scena si costruisca e
     si disegni senza finestra (la riga `render: ...` stampata dall'eseguibile
-    e' il criterio di passaggio).
+    e' il criterio di passaggio);
+ 14. `gui_headless_default_cwd` (solo se la GUI e' compilata) verifica che in
+     modalita' headless senza argomenti la directory corrente resti il
+     repository di prova, come prima dell'aggiunta della schermata iniziale;
+ 15. `gui_headless_bad_repo` (solo se la GUI e' compilata) verifica che un
+     percorso inesistente passato a CLI faccia uscire con errore invece di
+     aprire la schermata iniziale.
 
 I repository di scala sono sintetici e deterministici: `tests/make_scale_repo.c`
 genera su stdout uno stream per `git fast-import` (commit su `main`, un

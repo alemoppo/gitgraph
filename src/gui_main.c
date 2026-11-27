@@ -1,6 +1,8 @@
 /* gui_main.c - finestra SDL3/SDL3_ttf sulla scena (fase 5/6).
  *
  * Uso: gitgraph [opzioni] [percorso-repo]
+ *   senza percorso apre la schermata iniziale: selezione cartella o drag&drop;
+ *   con percorso apre direttamente il repository (come gitgraph_dump).
  *   --font PERCORSO   font TrueType (default: un font di sistema)
  *   --width N         larghezza della finestra (default 1100)
  *   --height N        altezza della finestra (default 760)
@@ -34,6 +36,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 /* Passo base in pixel di una corsia e di una riga, a zoom 1. */
 #define LANE_W 22.0f
@@ -98,8 +104,33 @@ typedef struct {
     FilterKind filter;
     size_t filter_branch; /* branch del filtro ancestrale */
     const char *repo;     /* per F5: ricaricare lo stesso repository */
+    char *repo_owned;     /* copia di repo, sostituibile con un drag&drop */
+    char notice[256];     /* ultimo messaggio (percorso non valido, ecc.) */
     TTF_Font *font;       /* per misurare le etichette dopo un rebuild */
 } App;
+
+/* Il dialogo di SDL e' asincrono e il callback puo' arrivare da un altro
+ * thread: qui viene solo copiato il risultato sotto mutex, senza toccare la
+ * finestra ne' lo stato della GUI. */
+typedef struct {
+    SDL_Mutex *lock;
+    char *path;
+    char error[256];
+    bool ready;
+    bool busy;
+} Picker;
+
+typedef struct {
+    Picker picker;
+    char message[512];
+} StartState;
+
+/* app_open_repo() e' definita prima di questi servizi: dichiararli qui evita
+ * di dover spostare il blocco dell'apertura in fondo al file. */
+static bool model_load(Model *m, const char *repo, char *err, size_t err_size);
+static void model_free(Model *m);
+static void app_clear_selection(App *app);
+static void app_resize(Model *m, App *app);
 
 static const char *const g_font_candidates[] = {
     "C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf",
@@ -113,7 +144,8 @@ static void print_help(void)
            "              [--headless] [--screenshot P] [--frames N]\n"
            "              [--select HASH|BRANCH] [--filter local|ancestors:BRANCH]\n"
            "              [--help] [percorso-repo]\n"
-           "  percorso-repo  default: directory corrente\n"
+           "  percorso-repo  se assente: schermata iniziale con selezione cartella\n"
+            "                 e drag&drop; in modalita' headless: directory corrente\n"
            "  --select       seleziona un commit (hash o prefisso) o un branch;\n"
            "                 col filtro deve restare visibile, altrimenti errore\n"
            "  --filter       vista filtrata: local (senza remoti) oppure\n"
@@ -278,6 +310,355 @@ static void update_label_widths(Render *sc, TTF_Font *font)
             a->h = ((double)th + 2.0 * LABEL_PAD) / (double)ROW_H;
         }
     }
+}
+
+/* ---------------------------------------------------------------------------
+ * Apertura del repository: argomento CLI, finestra di selezione o drag&drop.
+ * Il percorso del repository resta un input: nessun file dell'applicazione
+ * viene scritto dentro la cartella aperta.
+ * -------------------------------------------------------------------------*/
+
+static char *gui_path_join(const char *dir, const char *name)
+{
+    size_t a = strlen(dir), b = strlen(name);
+    bool sep = a > 0 && (dir[a - 1] == '/' || dir[a - 1] == '\\');
+    char *p = xmalloc(a + (sep ? 0 : 1) + b + 1);
+    memcpy(p, dir, a);
+    if (!sep)
+        p[a++] = '\\';
+    memcpy(p + a, name, b + 1);
+    return p;
+}
+
+static wchar_t *gui_utf8_to_wide(const char *s)
+{
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (n <= 0)
+        return NULL;
+    wchar_t *w = xmalloc((size_t)n * sizeof(wchar_t));
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n) <= 0) {
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+
+static char *gui_wide_to_utf8(const wchar_t *w)
+{
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    if (n <= 0)
+        return NULL;
+    char *s = xmalloc((size_t)n);
+    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, s, n, NULL, NULL) <= 0) {
+        free(s);
+        return NULL;
+    }
+    return s;
+}
+
+static char *gui_absolute_path(const char *path)
+{
+    wchar_t *w = gui_utf8_to_wide(path);
+    if (!w)
+        return NULL;
+    DWORD need = GetFullPathNameW(w, 0, NULL, NULL);
+    free(w);
+    if (need == 0)
+        return NULL;
+    wchar_t *full = xmalloc((size_t)need * sizeof(wchar_t));
+    w = gui_utf8_to_wide(path);
+    if (!w) {
+        free(full);
+        return NULL;
+    }
+    GetFullPathNameW(w, need, full, NULL);
+    free(w);
+    char *utf8 = gui_wide_to_utf8(full);
+    free(full);
+    return utf8;
+}
+
+/* Il drop puo' arrivare con virgolette, spazi o con un file/sottocartella:
+ * risaliamo fino alla cartella che contiene .git. Se non la troviamo,
+ * restituiamo il percorso assoluto e lasciamo a gitdata_load l'errore chiaro. */
+static char *gui_repo_root(const char *raw)
+{
+    if (!raw)
+        return NULL;
+    while (*raw == ' ' || *raw == '\t' || *raw == '"')
+        raw++;
+    size_t n = strlen(raw);
+    while (n > 0 && (raw[n - 1] == ' ' || raw[n - 1] == '\t' ||
+                     raw[n - 1] == '"'))
+        n--;
+    if (n == 0)
+        return NULL;
+
+    char *trimmed = xstrndup(raw, n);
+    char *abs = gui_absolute_path(trimmed);
+    free(trimmed);
+    if (!abs)
+        return NULL;
+
+    SDL_PathInfo info;
+    if (SDL_GetPathInfo(abs, &info) && info.type == SDL_PATHTYPE_FILE) {
+        char *slash = strrchr(abs, '\\');
+        char *slash_fwd = strrchr(abs, '/');
+        if (slash_fwd && (!slash || slash_fwd > slash))
+            slash = slash_fwd;
+        if (slash)
+            *slash = '\0';
+    }
+    for (;;) {
+        char *git = gui_path_join(abs, ".git");
+        bool found = SDL_GetPathInfo(git, &info);
+        free(git);
+        if (found)
+            return abs;
+        char *slash = strrchr(abs, '\\');
+        char *slash_fwd = strrchr(abs, '/');
+        if (slash_fwd && (!slash || slash_fwd > slash))
+            slash = slash_fwd;
+        if (!slash)
+            break;
+        *slash = '\0';
+        if (*abs == '\0')
+            break;
+    }
+    return abs;
+}
+
+static void SDLCALL picker_done(void *userdata, const char *const *files,
+                                int nfiles)
+{
+    Picker *p = userdata;
+    char *copy = NULL;
+    if (files && nfiles > 0 && files[0] && *files[0])
+        copy = xstrdup(files[0]);
+    SDL_LockMutex(p->lock);
+    p->busy = false;
+    free(p->path);
+    p->path = copy;
+    p->ready = copy != NULL;
+    if (!files)
+        snprintf(p->error, sizeof p->error, "errore nella finestra di selezione");
+    SDL_UnlockMutex(p->lock);
+}
+
+static bool picker_init(Picker *p)
+{
+    memset(p, 0, sizeof *p);
+    p->lock = SDL_CreateMutex();
+    return p->lock != NULL;
+}
+
+static void picker_free(Picker *p)
+{
+    if (!p->lock)
+        return;
+    SDL_LockMutex(p->lock);
+    free(p->path);
+    p->path = NULL;
+    SDL_UnlockMutex(p->lock);
+    SDL_DestroyMutex(p->lock);
+    p->lock = NULL;
+}
+
+static void picker_open(Picker *p, SDL_Window *win)
+{
+    bool open = false;
+    SDL_LockMutex(p->lock);
+    if (!p->busy) {
+        p->busy = true;
+        p->error[0] = '\0';
+        open = true;
+    }
+    SDL_UnlockMutex(p->lock);
+    if (open)
+        SDL_ShowOpenFolderDialog(picker_done, p, win, NULL, false);
+}
+
+/* Restituisce true se il dialogo ha prodotto un percorso. In caso di errore
+ * copia il messaggio in err, senza mai toccare la GUI dal callback. */
+static bool picker_take(Picker *p, char **out, char *err, size_t err_size)
+{
+    bool ready = false;
+    SDL_LockMutex(p->lock);
+    if (p->ready) {
+        *out = p->path;
+        p->path = NULL;
+        p->ready = false;
+        ready = true;
+    } else if (p->error[0]) {
+        snprintf(err, err_size, "%s", p->error);
+        p->error[0] = '\0';
+    }
+    SDL_UnlockMutex(p->lock);
+    return ready;
+}
+
+static void draw_text_centered(SDL_Renderer *ren, TTF_Font *font, int w,
+                               float y, const char *text, float pt,
+                               SDL_Color fg)
+{
+    if (!font || !text)
+        return;
+    float old_pt = TTF_GetFontSize(font);
+    TTF_SetFontSize(font, pt);
+    int tw = 0, th = 0;
+    if (TTF_GetStringSize(font, text, strlen(text), &tw, &th) && tw > 0)
+        draw_text(ren, font, (float)(w - tw) / 2.0f, y, text, strlen(text), fg);
+    TTF_SetFontSize(font, old_pt);
+}
+
+static SDL_FRect start_button_rect(int w, int h)
+{
+    float bw = 280.0f, bh = 52.0f;
+    SDL_FRect r = { (float)w / 2.0f - bw / 2.0f,
+                    (float)h * 0.56f - bh / 2.0f, bw, bh };
+    return r;
+}
+
+static bool point_in_rect(SDL_FRect r, float x, float y)
+{
+    return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+}
+
+static void draw_start_screen(SDL_Renderer *ren, TTF_Font *font, int w, int h,
+                              const char *message, bool busy)
+{
+    SDL_SetRenderDrawColor(ren, 18, 20, 26, 255);
+    SDL_RenderClear(ren);
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+
+    SDL_Color title = { 235, 240, 250, 255 };
+    SDL_Color body = { 190, 197, 210, 255 };
+    SDL_Color bad = { 255, 150, 140, 255 };
+    draw_text_centered(ren, font, w, (float)h * 0.24f, "gitgraph", 30.0f, title);
+    draw_text_centered(ren, font, w, (float)h * 0.35f,
+                       "Apri un repository Git", 20.0f, body);
+
+    SDL_FRect b = start_button_rect(w, h);
+    SDL_SetRenderDrawColor(ren, busy ? 45 : 40, busy ? 52 : 96,
+                           busy ? 62 : 150, 255);
+    SDL_RenderFillRect(ren, &b);
+    draw_text_centered(ren, font, w, b.y + 14.0f,
+                       busy ? "Selezione in corso..." : "Seleziona cartella",
+                       18.0f, title);
+
+    draw_text_centered(ren, font, w, b.y + b.h + 24.0f,
+                       "Oppure trascina qui una cartella di repository", 16.0f,
+                       body);
+    draw_text_centered(ren, font, w, b.y + b.h + 50.0f,
+                       "Invio apre la selezione, Esc esce", 14.0f, body);
+    if (message && *message)
+        draw_text_centered(ren, font, w, (float)h * 0.80f, message, 15.0f, bad);
+}
+
+/* Schermata iniziale: restituisce il percorso scelto (da liberare con free),
+ * oppure NULL se l'utente chiude la finestra. */
+static char *run_start_screen(SDL_Window *win, SDL_Renderer *ren,
+                              TTF_Font *font, int *w, int *h,
+                              const char *initial_message)
+{
+    StartState st;
+    memset(&st, 0, sizeof st);
+    if (initial_message)
+        snprintf(st.message, sizeof st.message, "%s", initial_message);
+    if (!picker_init(&st.picker)) {
+        fprintf(stderr, "mutex del selettore: %s\n", SDL_GetError());
+        return NULL;
+    }
+
+    bool running = true;
+    char *chosen = NULL;
+    while (running && !chosen) {
+        SDL_Event ev;
+        /* Il callback del dialogo puo' arrivare da un altro thread senza
+         * generare un evento SDL: un timeout breve lo rende visibile anche
+         * quando la finestra e' ferma. */
+        if (SDL_WaitEventTimeout(&ev, 100)) {
+            do {
+                if (ev.type == SDL_EVENT_QUIT) {
+                    running = false;
+                } else if (ev.type == SDL_EVENT_KEY_DOWN) {
+                    if (ev.key.key == SDLK_ESCAPE)
+                        running = false;
+                    else if (ev.key.key == SDLK_RETURN ||
+                             ev.key.key == SDLK_KP_ENTER || ev.key.key == SDLK_O)
+                        picker_open(&st.picker, win);
+                } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
+                           ev.button.button == SDL_BUTTON_LEFT) {
+                    SDL_GetWindowSizeInPixels(win, w, h);
+                    if (point_in_rect(start_button_rect(*w, *h), ev.button.x,
+                                      ev.button.y))
+                        picker_open(&st.picker, win);
+                } else if (ev.type == SDL_EVENT_DROP_FILE && ev.drop.data) {
+                    chosen = gui_repo_root(ev.drop.data);
+                    if (!chosen)
+                        snprintf(st.message, sizeof st.message,
+                                 "percorso trascinato non valido");
+                }
+            } while (SDL_PollEvent(&ev));
+        }
+
+        char err[256] = "";
+        char *picked = NULL;
+        if (picker_take(&st.picker, &picked, err, sizeof err)) {
+            chosen = gui_repo_root(picked);
+            free(picked);
+            if (!chosen)
+                snprintf(st.message, sizeof st.message,
+                         "percorso selezionato non valido");
+        } else if (err[0]) {
+            snprintf(st.message, sizeof st.message, "%s", err);
+        }
+
+        if (running && !chosen) {
+            SDL_GetWindowSizeInPixels(win, w, h);
+            bool busy = false;
+            SDL_LockMutex(st.picker.lock);
+            busy = st.picker.busy;
+            SDL_UnlockMutex(st.picker.lock);
+            draw_start_screen(ren, font, *w, *h, st.message, busy);
+            SDL_RenderPresent(ren);
+        }
+    }
+    picker_free(&st.picker);
+    if (!running) {
+        free(chosen);
+        return NULL;
+    }
+    return chosen;
+}
+
+/* Sostituisce il modello aperto (drop di un'altra cartella). In caso di
+ * errore lascia il grafo corrente e mostra il messaggio nella barra di stato. */
+static bool app_open_repo(Model *m, App *app, TTF_Font *font, const char *path)
+{
+    char err[1024];
+    Model next;
+    if (!model_load(&next, path, err, sizeof err)) {
+        snprintf(app->notice, sizeof app->notice, "%.255s", err);
+        fprintf(stderr, "errore: %s\n", err);
+        return false;
+    }
+    char *owned = xstrdup(next.data.repo_path);
+    model_free(m);
+    *m = next;
+    free(app->repo_owned);
+    app->repo_owned = owned;
+    app->repo = app->repo_owned;
+    app_clear_selection(app);
+    app->filter = FILTER_NONE;
+    app->filter_branch = NO_IDX;
+    app->view.zoom = 1.0;
+    app->view.off_x = 0;
+    app->view.off_y = 0;
+    update_label_widths(&m->sc, font);
+    app_resize(m, app);
+    app->notice[0] = '\0';
+    return true;
 }
 
 static void load_config(const GitData *data, GraphConfig *cfg)
@@ -601,11 +982,13 @@ static void draw_status(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
              app->filter_branch < m->hist.branch_count)
         snprintf(filt, sizeof filt, "antenati: %s",
                  m->hist.branches[app->filter_branch].name);
-    char line[512];
+    char line[768];
+    const char *notice = app->notice[0] ? app->notice : "";
     snprintf(line, sizeof line,
              "commit visibili: %zu   corsie: %zu   filtro: %s   "
-             "selezione: %s",
-             m->sc.dot_count, m->sc.lane_count, filt, sel);
+             "selezione: %s%s%s",
+             m->sc.dot_count, m->sc.lane_count, filt, sel,
+             notice[0] ? "   |   " : "", notice);
     if (!font)
         return;
     TTF_SetFontSize(font, STATUS_PT);
@@ -908,38 +1291,16 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    char err[1024];
-    Model m;
-    if (!model_load(&m, opt.repo, err, sizeof err)) {
-        fprintf(stderr, "errore: %s\n", err);
-        return 1;
-    }
-
-    App app;
-    memset(&app, 0, sizeof app);
-    app.sel_commit = NO_IDX;
-    app.sel_branch = NO_IDX;
-    app.filter_branch = NO_IDX;
-    app.repo = opt.repo;
-    app.view.zoom = 1.0;
-    app.win_w = opt.width;
-    app.win_h = opt.height;
-    if (!app_prepare(&m, &app, &opt)) {
-        model_free(&m);
-        return 2;
-    }
-
     bool headless = opt.headless || opt.screenshot != NULL || opt.frames > 0;
     if (headless)
         SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
-
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
-        model_free(&m);
         return 1;
     }
 
-    SDL_Window *win = SDL_CreateWindow("gitgraph", opt.width, opt.height,
+    int win_w = opt.width, win_h = opt.height;
+    SDL_Window *win = SDL_CreateWindow("gitgraph", win_w, win_h,
                                        SDL_WINDOW_RESIZABLE);
     SDL_Renderer *ren = win ? SDL_CreateRenderer(win, NULL) : NULL;
     if (!win || !ren) {
@@ -949,15 +1310,8 @@ int main(int argc, char **argv)
         if (win)
             SDL_DestroyWindow(win);
         SDL_Quit();
-        model_free(&m);
         return 1;
     }
-    printf("render: %zu commit, %zu corsie, %zu righe, %zu archi, %zu etichette "
-           "(driver %s, renderer %s)\n",
-           m.sc.dot_count, m.sc.lane_count, m.sc.rows, m.sc.line_count,
-           m.sc.anchor_count, SDL_GetCurrentVideoDriver(),
-           SDL_GetRendererName(ren));
-    fflush(stdout);
 
     TTF_Font *font = NULL;
     if (TTF_Init()) {
@@ -978,11 +1332,70 @@ int main(int argc, char **argv)
         fprintf(stderr, "avviso: TTF_Init: %s (etichette disattivate)\n",
                 SDL_GetError());
     }
+
+    Model m;
+    memset(&m, 0, sizeof m);
+    App app;
+    memset(&app, 0, sizeof app);
+    char *repo_owned = NULL;
+    char start_error[512] = "";
+    bool model_ok = false;
+    int rc = 0;
+
+    /* In modalita' headless senza argomenti resta la directory corrente,
+     * cosi' gli screenshot e i test non cambiano comportamento. */
+    if (opt.repo)
+        repo_owned = xstrdup(opt.repo);
+    else if (headless)
+        repo_owned = xstrdup(".");
+    else
+        repo_owned = run_start_screen(win, ren, font, &win_w, &win_h, NULL);
+
+    if (!repo_owned)
+        goto cleanup; /* finestra chiusa dalla schermata iniziale */
+    for (;;) {
+        char err[1024];
+        if (model_load(&m, repo_owned, err, sizeof err)) {
+            model_ok = true;
+            break;
+        }
+        fprintf(stderr, "errore: %s\n", err);
+        if (headless) {
+            rc = 1;
+            goto cleanup;
+        }
+        snprintf(start_error, sizeof start_error, "%.511s", err);
+        char *retry =
+            run_start_screen(win, ren, font, &win_w, &win_h, start_error);
+        if (!retry)
+            goto cleanup;
+        free(repo_owned);
+        repo_owned = retry;
+    }
+
+    app.repo_owned = repo_owned;
+    repo_owned = NULL;
+    app.repo = app.repo_owned;
+    app.sel_commit = NO_IDX;
+    app.sel_branch = NO_IDX;
+    app.filter_branch = NO_IDX;
+    app.view.zoom = 1.0;
+    app.win_w = win_w;
+    app.win_h = win_h;
     app.font = font;
     update_label_widths(&m.sc, font);
-
     SDL_GetWindowSizeInPixels(win, &app.win_w, &app.win_h);
     app_resize(&m, &app);
+    if (!app_prepare(&m, &app, &opt)) {
+        rc = 2;
+        goto cleanup;
+    }
+    printf("render: %zu commit, %zu corsie, %zu righe, %zu archi, %zu etichette "
+           "(driver %s, renderer %s)\n",
+           m.sc.dot_count, m.sc.lane_count, m.sc.rows, m.sc.line_count,
+           m.sc.anchor_count, SDL_GetCurrentVideoDriver(),
+           SDL_GetRendererName(ren));
+    fflush(stdout);
 
     bool running = true;
     if (headless) {
@@ -1039,6 +1452,12 @@ int main(int argc, char **argv)
                     } else {
                         handle_key(&ev.key, &m, &app, &running);
                     }
+                } else if (ev.type == SDL_EVENT_DROP_FILE && ev.drop.data) {
+                    char *root = gui_repo_root(ev.drop.data);
+                    if (root) {
+                        app_open_repo(&m, &app, font, root);
+                        free(root);
+                    }
                 } else if (ev.type == SDL_EVENT_MOUSE_WHEEL) {
                     if (SDL_GetModState() & SDL_KMOD_CTRL) {
                         app.view.zoom *= (ev.wheel.y > 0) ? 1.1 : 1 / 1.1;
@@ -1079,12 +1498,16 @@ int main(int argc, char **argv)
         }
     }
 
+cleanup:
+    if (model_ok)
+        model_free(&m);
+    free(app.repo_owned);
+    free(repo_owned);
     if (font)
         TTF_CloseFont(font);
     TTF_Quit();
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
     SDL_Quit();
-    model_free(&m);
-    return 0;
+    return rc;
 }

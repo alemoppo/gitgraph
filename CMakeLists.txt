@@ -253,6 +253,26 @@ if(GG_GUI_OK)
                          PASS_REGULAR_EXPRESSION "render:"
                          TIMEOUT 120)
 
+    # Senza argomenti, in modalita' headless, resta la directory corrente:
+    # la schermata iniziale e' solo interattiva e non deve rompere gli script.
+    add_test(NAME gui_headless_default_cwd
+             COMMAND gitgraph --headless --frames 1
+                     --screenshot "${CMAKE_CURRENT_BINARY_DIR}/gui_headless_default.bmp")
+    set_tests_properties(gui_headless_default_cwd PROPERTIES
+                         WORKING_DIRECTORY "${GG_TEST_REPO}"
+                         FIXTURES_REQUIRED testrepo
+                         PASS_REGULAR_EXPRESSION "render:"
+                         TIMEOUT 120)
+
+    # Un percorso non valido passato a CLI deve essere un errore, non una
+    # schermata iniziale silenziosa (che in headless non ha senso).
+    add_test(NAME gui_headless_bad_repo
+             COMMAND gitgraph --headless
+                     "${CMAKE_CURRENT_BINARY_DIR}/repo_inesistente_gui")
+    set_tests_properties(gui_headless_bad_repo PROPERTIES
+                         WILL_FAIL TRUE
+                         TIMEOUT 120)
+
     message(STATUS "GUI SDL3 abilitata: target gitgraph (eseguibile in build/gitgraph.exe)")
 else()
     message(STATUS "GUI SDL3 non compilata (SDL3/SDL3_ttf assenti o GG_BUILD_GUI=OFF)")
