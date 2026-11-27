@@ -373,8 +373,10 @@ static void picker_open(Picker *p, SDL_Window *win)
     if (!p->busy) {
         p->busy = true;
         p->error[0] = '\0';
-        /* Sotto lo stesso lock: la schermata non puo' rilasciare il suo
-         * riferimento (e liberare p) tra il controllo e il retain. */
+        /* Il chiamante (la schermata) detiene gia' un riferimento, quindi p
+         * non puo' essere liberato prima di questo retain. Prenderlo qui,
+         * prima di avviare il dialogo, evita che un callback molto rapido
+         * cada nel periodo senza riferimento del dialogo. */
         gui_ref_retain(p->refs);
         open = true;
     }

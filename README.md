@@ -451,7 +451,11 @@ finestra. Con un argomento si apre direttamente il repository:
     build/gitgraph "D:\Repositories\ProgettoA"
 
 Il percorso puo' essere anche una sottocartella o un file: si risale alla
-prima cartella che contiene `.git`. Se il carico fallisce, la schermata
+prima cartella che contiene `.git` (`.git` puo' essere una directory o un
+file, come nei worktree). Come `git` senza `GIT_CEILING_DIRECTORIES`, se una
+cartella scelta non e' un repository viene usato il primo antenato con
+`.git`; se non ce n'e' alcuno, resta il percorso scelto e `gitdata_load()`
+segnala l'errore. Se il carico fallisce, la schermata
 iniziale mostra l'errore e permette di riprovare (in modalita' headless,
 invece, l'errore termina il programma). Durante il disegno, un altro
 repository trascinato sulla finestra sostituisce quello aperto; `F5`

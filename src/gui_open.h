@@ -26,8 +26,10 @@ bool gui_picker_result(const char *const *filelist, int filter, char **out,
 char *gui_repo_root(const char *raw);
 
 /* Toglie l'ultimo componente, preservando radici drive, UNC normali e UNC
- * estese (\\?\UNC\server\share). Riporta false quando p e' gia' la radice.
- * Esportata per poter testare la risalita senza un filesystem. */
+ * estese (\\?\UNC\server\share). Riporta false quando il risultato e' la
+ * radice, true quando e' stato rimosso un componente. Si assume un percorso
+ * assoluto Windows gia' normalizzato (barre rovesciate). Esportata per poter
+ * testare la risalita senza un filesystem. */
 bool gui_parent_path(char *p);
 
 /* Contatore di riferimenti con mutex: serve al selettore asincrono per non

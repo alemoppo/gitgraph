@@ -10,6 +10,8 @@
 #include "gui_open.h"
 #include "util.h"
 
+#include <SDL3/SDL.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -132,6 +134,42 @@ static bool absolute(char *out, size_t cap, const char *path)
                                NULL, NULL) > 0;
 }
 
+/* GetTempPathA userebbe la code page ANSI, mentre il programma lavora in
+ * UTF-8: usare la variante W e convertire. Toglie anche la barra finale. */
+static bool temp_dir_utf8(char *out, size_t cap)
+{
+    wchar_t w[MAX_PATH];
+    DWORD n = GetTempPathW(MAX_PATH, w);
+    if (n == 0 || n >= MAX_PATH)
+        return false;
+    while (n > 1 && (w[n - 1] == L'\\' || w[n - 1] == L'/'))
+        w[--n] = 0;
+    int m = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, NULL, NULL);
+    return m > 0 && (size_t)m < cap;
+}
+
+/* true se qualche antenato contiene .git: in quel caso il test del percorso
+ * "senza alcun repo" non e' deterministico e va saltato. */
+static bool has_git_ancestor(const char *path)
+{
+    char p[MAX_PATH], g[MAX_PATH];
+    if (!absolute(p, sizeof p, path))
+        return false;
+    for (;;) {
+        snprintf(g, sizeof g, "%.200s\\.git", p);
+        wchar_t *wg = wide(g);
+        bool found = false;
+        if (wg) {
+            found = GetFileAttributesW(wg) != INVALID_FILE_ATTRIBUTES;
+            free(wg);
+        }
+        if (found)
+            return true;
+        if (!gui_parent_path(p))
+            return false;
+    }
+}
+
 /* Confronta il risultato con un percorso atteso dopo averlo reso assoluto:
  * i percorsi passati da CMake usano '/' e '\\' in modo misto. */
 static void check_root(const char *got, const char *expected, const char *what)
@@ -193,6 +231,16 @@ static void test_parent_paths(void)
     CHECK(!gui_parent_path(p) && strcmp(p, "\\\\?\\UNC\\server\\share") == 0,
           "radice UNC estesa: %s", p);
 
+    /* Windows accetta anche minuscole e forme miste. */
+    strcpy(p, "\\\\?\\unc\\server\\share\\a\\b");
+    CHECK(gui_parent_path(p) && strcmp(p, "\\\\?\\unc\\server\\share\\a") == 0,
+          "padre UNC estesa minuscola: %s", p);
+    CHECK(!gui_parent_path(p) && strcmp(p, "\\\\?\\unc\\server\\share") == 0,
+          "radice UNC estesa minuscola: %s", p);
+    strcpy(p, "\\\\?\\Unc\\server\\share\\a");
+    CHECK(!gui_parent_path(p) && strcmp(p, "\\\\?\\Unc\\server\\share") == 0,
+          "radice UNC estesa mista: %s", p);
+
     strcpy(p, "\\\\?\\C:\\a");
     CHECK(!gui_parent_path(p) && strcmp(p, "\\\\?\\C:\\") == 0,
           "radice drive estesa: %s", p);
@@ -215,9 +263,60 @@ static void test_refcount(void)
 
     /* Ordine inverso: callback prima della chiusura della schermata. */
     r = gui_ref_new();
+    CHECK(r != NULL, "gui_ref_new (secondo)");
+    if (!r)
+        return;
     gui_ref_retain(r);
     CHECK(!gui_ref_release(r), "rilascio callback prima della schermata");
     CHECK(gui_ref_release(r), "rilascio schermata finale");
+}
+
+typedef struct {
+    GuiRef *ref;
+    SDL_AtomicInt *last;
+} RefCtx;
+
+static int SDLCALL ref_thread(void *data)
+{
+    RefCtx *ctx = data;
+    /* retain/release ripetuti: il riferimento del thread resta vivo per
+     * tutta la durata, cosi' l'oggetto non viene liberato durante i loop. */
+    for (int i = 0; i < 200; i++) {
+        gui_ref_retain(ctx->ref);
+        gui_ref_release(ctx->ref);
+    }
+    if (gui_ref_release(ctx->ref))
+        SDL_AddAtomicInt(ctx->last, 1);
+    return 0;
+}
+
+static void test_refcount_threads(void)
+{
+    GuiRef *r = gui_ref_new();
+    CHECK(r != NULL, "gui_ref_new (concorrenza)");
+    if (!r)
+        return;
+    SDL_AtomicInt last = { 0 };
+    RefCtx ctx = { r, &last };
+    SDL_Thread *th[4];
+    const int n = (int)(sizeof th / sizeof th[0]);
+
+    for (int i = 0; i < n; i++)
+        gui_ref_retain(r); /* un riferimento per ciascun thread */
+    for (int i = 0; i < n; i++)
+        th[i] = SDL_CreateThread(ref_thread, "gg_ref", &ctx);
+    for (int i = 0; i < n; i++) {
+        int rc = 1;
+        if (th[i])
+            SDL_WaitThread(th[i], &rc);
+        CHECK(th[i] != NULL && rc == 0, "thread di refcount %d", i);
+    }
+    /* Il riferimento iniziale di gui_ref_new resta al main: e' l'ultimo a
+     * essere rilasciato. Conta anche lui, cosi' l'atteso e' esattamente uno. */
+    if (gui_ref_release(r))
+        SDL_AddAtomicInt(&last, 1);
+    CHECK(SDL_GetAtomicInt(&last) == 1, "ultimo rilascio concorrente: %d",
+          SDL_GetAtomicInt(&last));
 }
 
 int main(int argc, char **argv)
@@ -232,6 +331,7 @@ int main(int argc, char **argv)
     test_picker_result();
     test_parent_paths();
     test_refcount();
+    test_refcount_threads();
 
     char root[MAX_PATH], sub[MAX_PATH], file[MAX_PATH];
     if (!absolute(root, sizeof root, repo)) {
@@ -316,15 +416,19 @@ int main(int argc, char **argv)
     /* Fuori da qualsiasi repository: meglio restituire il percorso scelto
      * che la radice del volume raggiunta risalendo. */
     char tmpdir[MAX_PATH], outside[MAX_PATH];
-    DWORD dn = GetTempPathA(sizeof tmpdir, tmpdir);
-    if (dn > 0 && dn < sizeof tmpdir) {
+    if (temp_dir_utf8(tmpdir, sizeof tmpdir)) {
         snprintf(outside, sizeof outside, "%.180s\\gg_gui_open_no_repo", tmpdir);
-        remove_tree(outside);
-        CHECK(make_dir(outside), "creazione cartella fuori dal repo");
-        got = gui_repo_root(outside);
-        check_root(got, outside, "senza alcun repo");
-        free(got);
-        remove_tree(outside);
+        if (has_git_ancestor(tmpdir)) {
+            /* Runner con .git in un antenato: il comportamento atteso cambia. */
+            printf("SKIP senza alcun repo: .git in un antenato di %s\n", tmpdir);
+        } else {
+            remove_tree(outside);
+            CHECK(make_dir(outside), "creazione cartella fuori dal repo");
+            got = gui_repo_root(outside);
+            check_root(got, outside, "senza alcun repo");
+            free(got);
+            remove_tree(outside);
+        }
     }
 
     /* Radice del volume: non deve diventare "C:" (directory corrente del

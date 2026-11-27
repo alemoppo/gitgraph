@@ -118,7 +118,8 @@ static size_t unc_root_end(const char *p, size_t n, size_t k)
 }
 
 /* Toglie l'ultimo componente, preservando la radice del volume. Riporta
- * false quando p e' gia' la radice, dopo averla scritta in p. */
+ * false quando il risultato e' la radice (sia che p lo fosse gia', sia che
+ * ci si arrivi risalendo), true quando e' stato rimosso un componente. */
 bool gui_parent_path(char *p)
 {
     size_t n = strlen(p);
@@ -131,7 +132,7 @@ bool gui_parent_path(char *p)
         return false;
     size_t slash = start - 1;
 
-    /* C:\... (o C:/...), anche nella forma estesa \\?\C\: la radice e'
+    /* C:\... (o C:/...), anche nella forma estesa \\?\C:\. La radice e'
      * "C:\" / "\\?\C:\": non trasformarla in "C:" / "\\?\C:". */
     bool extended = n >= 4 && p[0] == '\\' && p[1] == '\\' &&
                     p[2] == '?' && p[3] == '\\';
@@ -148,7 +149,10 @@ bool gui_parent_path(char *p)
 
     /* UNC estesa \\?\UNC\server\share: la radice e' \\?\UNC\server\share,
      * non \\?\UNC (che non identifica alcuna condivisione). */
-    if (extended && n >= 8 && memcmp(p + 4, "UNC\\", 4) == 0) {
+    /* Windows accetta \\?\unc\ e forme miste: il confronto deve essere
+     * case-insensitive, altrimenti si cade nel ramo UNC normale e la radice
+     * diventa \\?\unc invece di \\?\unc\server\share. */
+    if (extended && n >= 8 && SDL_strncasecmp(p + 4, "UNC\\", 4) == 0) {
         size_t k = unc_root_end(p, n, 8);
         if (slash <= k) {
             p[k] = '\0';
