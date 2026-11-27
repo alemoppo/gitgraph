@@ -23,9 +23,14 @@ bool gui_picker_result(const char *const *filelist, int filter, char **out,
     (void)filter;
     *out = NULL;
     if (!filelist) {
-        if (err && err_size)
-            snprintf(err, err_size, "errore nella finestra di selezione: %s",
-                     SDL_GetError());
+        if (err && err_size) {
+            const char *detail = SDL_GetError();
+            if (detail && *detail)
+                snprintf(err, err_size, "errore nella finestra di selezione: %s",
+                         detail);
+            else
+                snprintf(err, err_size, "errore nella finestra di selezione");
+        }
         return false;
     }
     if (!filelist[0] || !*filelist[0])

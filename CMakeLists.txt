@@ -302,6 +302,14 @@ if(GG_GUI_OK)
                          PASS_REGULAR_EXPRESSION "errore:"
                          TIMEOUT 120)
 
+    # Un argomento vuoto (per esempio "%REPO%" non espansa) deve essere un
+    # errore esplicito, non una chiusura silenziosa con codice 0.
+    add_test(NAME gui_headless_empty_arg
+             COMMAND gitgraph --headless "")
+    set_tests_properties(gui_headless_empty_arg PROPERTIES
+                         PASS_REGULAR_EXPRESSION "errore:"
+                         TIMEOUT 120)
+
     message(STATUS "GUI SDL3 abilitata: target gitgraph (eseguibile in build/gitgraph.exe)")
 else()
     message(STATUS "GUI SDL3 non compilata (SDL3/SDL3_ttf assenti o GG_BUILD_GUI=OFF)")

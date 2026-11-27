@@ -31,6 +31,10 @@
 #include "util.h"
 
 #include <SDL3/SDL.h>
+/* SDL_main.h converte argv in UTF-8 su Windows: gui_repo_root() si aspetta
+ * UTF-8, quindi senza questo include un percorso con accenti passato da CLI
+ * verrebbe interpretato con la code page ANSI. */
+#include <SDL3/SDL_main.h>
 #include <SDL3_ttf/SDL_ttf.h>
 
 #include <math.h>
@@ -1266,9 +1270,14 @@ int main(int argc, char **argv)
 
     /* In modalita' headless senza argomenti resta la directory corrente,
      * cosi' gli screenshot e i test non cambiano comportamento. */
-    if (opt.repo)
+    if (opt.repo) {
         repo_owned = gui_repo_root(opt.repo);
-    else if (headless)
+        if (!repo_owned) {
+            fprintf(stderr, "errore: percorso non valido: %s\n", opt.repo);
+            rc = 1;
+            goto cleanup;
+        }
+    } else if (headless)
         repo_owned = xstrdup(".");
     else
         repo_owned = run_start_screen(win, ren, font, &win_w, &win_h, NULL);

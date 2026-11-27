@@ -355,11 +355,17 @@ int main(int argc, char **argv)
           got ? got : "(null)");
     free(got);
 
-    char base[MAX_PATH];
+    char base[MAX_PATH], base_norm[MAX_PATH];
     snprintf(base, sizeof base, "%.200s\\gui_open_tmp", build);
     remove_tree(base);
     if (!make_dir(base)) {
         printf("FALLITO: creazione directory temporanea\n");
+        return 2;
+    }
+    /* gui_find_git_root() presuppone un percorso assoluto normalizzato:
+     * CMake passa build con separatori misti (e su UNC potrebbe iniziare //). */
+    if (!absolute(base_norm, sizeof base_norm, base)) {
+        printf("FALLITO: normalizzazione directory temporanea\n");
         return 2;
     }
 
@@ -400,7 +406,7 @@ int main(int argc, char **argv)
     snprintf(empty, sizeof empty, "%.200s\\senza_repo", base);
     CHECK(make_dir(empty), "creazione cartella senza repo");
     CHECK(absolute(norm_empty, sizeof norm_empty, empty), "assoluto senza repo");
-    char *expected = gui_find_git_root(base);
+    char *expected = gui_find_git_root(base_norm);
     got = gui_repo_root(empty);
     CHECK(got && strchr(got, ':') && strchr(got, '\\'),
           "percorso senza repo non assoluto: %s", got ? got : "(null)");
