@@ -3,13 +3,14 @@
 # Eseguito da ctest come:
 #   cmake -DGG_BUILD_ROOT=<build> -DGG_SOURCE_DIR=<repo> -P questo-file
 #
-# La pulizia la fa questa fixture e non lo script: viene rimosso il solo
-# percorso atteso del repository di prova, <build>/test-repos/gitgraph_test_repo,
-# scritto qui e ricavato dalla directory di build (non da un parametro), poi
-# make_test_repo.bat crea il repository (che non cancella mai nulla). Passare da
-# uno script CMake evita del tutto le bizzarrie di quoting di "cmd /c" quando
-# ctest lancia direttamente un file .bat. Gitgraph e' supportato solo su
-# Windows: fuori da qui la generazione non e' prevista.
+# La pulizia la fa questa fixture e non lo script: vengono rimossi solo i due
+# percorsi attesi, <build>/test-repos/gitgraph_test_repo e
+# <build>/test-repos/longrefs, scritti qui e ricavati dalla directory di build
+# (non da un parametro). Poi make_test_repo.bat crea il repository principale
+# (che non cancella mai nulla) e qui viene creato quello con i ref lunghi.
+# Passare da uno script CMake evita del tutto le bizzarrie di quoting di
+# "cmd /c" quando ctest lancia direttamente un file .bat. Gitgraph e'
+# supportato solo su Windows: fuori da qui la generazione non e' prevista.
 
 foreach(v GG_BUILD_ROOT GG_SOURCE_DIR)
     if(NOT DEFINED ${v})
@@ -23,7 +24,7 @@ if(NOT WIN32)
     message(FATAL_ERROR "gitgraph supporta solo Windows")
 endif()
 
-# si cancella solo il percorso atteso, scritto qui sotto e dentro la build
+# si cancellano solo i percorsi attesi, scritti qui sotto e dentro la build
 set(gg_repo "${GG_BUILD_ROOT}/test-repos/gitgraph_test_repo")
 file(REMOVE_RECURSE "${gg_repo}")
 

@@ -86,8 +86,9 @@ add_executable(fake_git tests/fake_git.c)
 # mai "cmd /c" direttamente (quoting di cmd poco controllabile).
 #
 # Lo script crea il repository e non cancella mai nulla: la pulizia la fa
-# questa fixture, che rimuove solo <build>/test-repos/gitgraph_test_repo, il
-# percorso scritto nel codice della fixture e ricavato dalla directory di build
+# questa fixture, che rimuove solo i due percorsi attesi
+# <build>/test-repos/gitgraph_test_repo e <build>/test-repos/longrefs, scritti
+# nel codice della fixture e ricavati dalla directory di build
 # (non da un parametro).
 set(GG_TEST_ROOT "${CMAKE_CURRENT_BINARY_DIR}/test-repos")
 set(GG_TEST_REPO "${GG_TEST_ROOT}/gitgraph_test_repo")
