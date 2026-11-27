@@ -459,7 +459,7 @@ segnala l'errore. Se il carico fallisce, la schermata
 iniziale mostra l'errore e permette di riprovare (in modalita' headless,
 invece, l'errore termina il programma). Durante il disegno, un altro
 repository trascinato sulla finestra sostituisce quello aperto; `F5`
-ricarica sempre quello corrente. Se vengono trascinati piu' file insetti,
+ricarica sempre quello corrente. Se vengono trascinati piu' file insieme,
 nella schermata iniziale vale il primo percorso valido, durante il disegno
 l'ultimo. Le opzioni `--select` e `--filter` si
 applicano al repository scelto: se non sono valide, in modalita' interattiva
