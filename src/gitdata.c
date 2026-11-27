@@ -600,7 +600,7 @@ static bool parse_commits(const StrBuf *raw, GitData *d, char *err, size_t err_s
                     p = end;
                     break;
                 }
-                snprintf(err, err_size, "output di git log troncato (campo %d)", f);
+                set_err(err, err_size, "output di git log troncato (campo %d)", f);
                 return false;
             }
             lens[f] = (size_t)(nul - p);
@@ -610,7 +610,7 @@ static bool parse_commits(const StrBuf *raw, GitData *d, char *err, size_t err_s
             /* puo' capitare solo per l'eventuale NUL finale: salta */
             if (lens[0] == 0 && p >= end)
                 break;
-            snprintf(err, err_size, "output di git log inatteso (campo hash non esadecimale)");
+            set_err(err, err_size, "output di git log inatteso (campo hash non esadecimale)");
             return false;
         }
         if (d->commit_count == cap) {
@@ -839,7 +839,7 @@ bool gitdata_load(GitData *out, const char *path, char *err, size_t err_size)
 
     char *repo = repo_argument(path);
     if (!repo) {
-        snprintf(err, err_size, "percorso del repository non valido");
+        set_err(err, err_size, "percorso del repository non valido");
         return false;
     }
     out->repo_path = repo;
@@ -855,12 +855,12 @@ bool gitdata_load(GitData *out, const char *path, char *err, size_t err_size)
         sb_clear(&so);
         sb_clear(&se);
         if (!run_git(args, &so, &se, &code, errbuf, sizeof errbuf)) {
-            snprintf(err, err_size, "%s", errbuf);
+            set_err(err, err_size, "%s", errbuf);
             goto fail;
         }
         if (code != 0) {
             first_line(se.data, firstl, sizeof firstl);
-            snprintf(err, err_size, "'%s' non e' un repository git valido: %s",
+            set_err(err, err_size, "'%s' non e' un repository git valido: %s",
                      repo, firstl);
             goto fail;
         }
@@ -872,7 +872,7 @@ bool gitdata_load(GitData *out, const char *path, char *err, size_t err_size)
         sb_clear(&so);
         sb_clear(&se);
         if (!run_git(args, &so, &se, &code, errbuf, sizeof errbuf)) {
-            snprintf(err, err_size, "%s", errbuf);
+            set_err(err, err_size, "%s", errbuf);
             goto fail;
         }
         if (code == 0 && so.len > 0) {
@@ -887,7 +887,7 @@ bool gitdata_load(GitData *out, const char *path, char *err, size_t err_size)
         sb_clear(&so);
         sb_clear(&se);
         if (!run_git(args, &so, &se, &code, errbuf, sizeof errbuf)) {
-            snprintf(err, err_size, "%s", errbuf);
+            set_err(err, err_size, "%s", errbuf);
             goto fail;
         }
         if (code == 0 && so.len > 0) {
@@ -905,12 +905,12 @@ bool gitdata_load(GitData *out, const char *path, char *err, size_t err_size)
         sb_clear(&so);
         sb_clear(&se);
         if (!run_git(args, &so, &se, &code, errbuf, sizeof errbuf)) {
-            snprintf(err, err_size, "%s", errbuf);
+            set_err(err, err_size, "%s", errbuf);
             goto fail;
         }
         if (code != 0) {
             first_line(se.data, firstl, sizeof firstl);
-            snprintf(err, err_size, "git for-each-ref fallito: %s", firstl);
+            set_err(err, err_size, "git for-each-ref fallito: %s", firstl);
             goto fail;
         }
         if (!parse_refs(&so, out, err, err_size))
@@ -941,12 +941,12 @@ bool gitdata_load(GitData *out, const char *path, char *err, size_t err_size)
         sb_clear(&so);
         sb_clear(&se);
         if (!run_git(args, &so, &se, &code, errbuf, sizeof errbuf)) {
-            snprintf(err, err_size, "%s", errbuf);
+            set_err(err, err_size, "%s", errbuf);
             goto fail;
         }
         if (code != 0) {
             first_line(se.data, firstl, sizeof firstl);
-            snprintf(err, err_size, "git log fallito: %s", firstl);
+            set_err(err, err_size, "git log fallito: %s", firstl);
             goto fail;
         }
         if (!parse_commits(&so, out, err, err_size))

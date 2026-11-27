@@ -1217,6 +1217,49 @@ static void test_path_utf8(void)
     CHECK(!git_path_to_utf8(win, NULL, sizeof out, NULL), "out NULL");
 }
 
+/* Il contratto di gitdata_load dice che err puo' essere NULL: tutti i
+ * percorsi d'errore devono rispettarlo, non solo quelli interni che usano
+ * gia' set_err(). */
+static void test_optional_error_buffer(const char *repo_path)
+{
+    char temp[MAX_PATH];
+    DWORD tn = GetTempPathA(sizeof temp, temp);
+    CHECK(tn > 0 && tn < sizeof temp, "percorso temporaneo non ottenibile");
+    if (tn == 0 || tn >= sizeof temp)
+        return;
+
+    char missing[MAX_PATH];
+    snprintf(missing, sizeof missing, "%sgg_missing_repo_err_null", temp);
+
+    GitData d;
+    char err[1024];
+
+    bool ok = gitdata_load(&d, repo_path, NULL, 0);
+    CHECK(ok, "caricamento valido con err NULL e err_size 0 fallito");
+    if (ok)
+        gitdata_free(&d);
+
+    ok = gitdata_load(&d, repo_path, NULL, sizeof err);
+    CHECK(ok, "caricamento valido con err NULL e err_size maggiore di 0 fallito");
+    if (ok)
+        gitdata_free(&d);
+
+    char untouched[4] = {'x', 'x', 'x', 'x'};
+    ok = gitdata_load(&d, missing, untouched, 0);
+    CHECK(!ok, "percorso inesistente con err_size 0 e' riuscito");
+    CHECK(untouched[0] == 'x' && untouched[1] == 'x' &&
+              untouched[2] == 'x' && untouched[3] == 'x',
+          "err_size 0 ha scritto nel buffer");
+
+    ok = gitdata_load(&d, missing, NULL, sizeof err);
+    CHECK(!ok, "percorso inesistente con err NULL e err_size maggiore di 0 e' riuscito");
+
+    memset(err, 0, sizeof err);
+    ok = gitdata_load(&d, missing, err, sizeof err);
+    CHECK(!ok, "percorso inesistente con buffer normale e' riuscito");
+    CHECK(err[0] != '\0', "messaggio d'errore mancante con buffer normale");
+}
+
 int main(int argc, char **argv)
 {
 #ifdef _WIN32
@@ -1249,6 +1292,8 @@ int main(int argc, char **argv)
               "load non deterministico alla posizione %zu", i);
     }
     gitdata_free(&data2);
+
+    test_optional_error_buffer(argv[1]);
 
     int rc = 0;
     rc |= test_gitdata(&data);
