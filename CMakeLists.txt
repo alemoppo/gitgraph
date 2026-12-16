@@ -37,6 +37,7 @@ add_library(gg_core STATIC
     src/history.c
     src/layout.c
     src/render.c
+    src/gui_search.c
 )
 target_include_directories(gg_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
@@ -72,6 +73,10 @@ target_link_libraries(test_layout PRIVATE gg_core)
 # etichette. Headless, senza SDL: verifica coordinate e determinismo.
 add_executable(test_render tests/test_render.c)
 target_link_libraries(test_render PRIVATE gg_core)
+
+# Risoluzione delle ricerche della toolbar (branch/tag/hash), senza SDL.
+add_executable(test_gui_search tests/test_gui_search.c)
+target_link_libraries(test_gui_search PRIVATE gg_core)
 
 # Generatore di repository sintetici: scrive su stdout uno stream per
 # "git fast-import" (nessuna dipendenza dal core, serve solo la libc).
@@ -119,6 +124,8 @@ set_tests_properties(layout PROPERTIES FIXTURES_REQUIRED testrepo)
 # ancore, e determinismo. Headless, senza SDL.
 add_test(NAME render COMMAND test_render "${GG_TEST_REPO}")
 set_tests_properties(render PROPERTIES FIXTURES_REQUIRED testrepo)
+
+add_test(NAME gui_search COMMAND test_gui_search)
 
 # Invarianza per rinomina: la genealogia non deve dipendere dall'ordine
 # alfabetico dei nomi. Il test rinomina i riferimenti in memoria (stessi commit,
@@ -294,6 +301,19 @@ if(GG_GUI_OK)
     set_tests_properties(gui_headless_filter PROPERTIES
                          FIXTURES_REQUIRED testrepo
                          PASS_REGULAR_EXPRESSION "screenshot:"
+                         TIMEOUT 120)
+
+    # Ricerca della toolbar provata end-to-end da CLI: branch, tag, hash,
+    # prefisso, errori e filtro attivo.
+    add_test(NAME gui_search_cli
+             COMMAND "${CMAKE_COMMAND}"
+                     "-DGITGRAPH=$<TARGET_FILE:gitgraph>"
+                     "-DREPO=${GG_TEST_REPO}"
+                     "-DBUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_search_cli.cmake")
+    set_tests_properties(gui_search_cli PROPERTIES
+                         FIXTURES_REQUIRED testrepo
+                         PASS_REGULAR_EXPRESSION "gui_search_cli: ok"
                          TIMEOUT 120)
 
     # Senza argomenti, in modalita' headless, resta la directory corrente:

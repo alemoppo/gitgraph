@@ -21,10 +21,13 @@
  * scorrere, PagSu/PagGiu di una schermata, Home/Fine, "+"/"-" per lo zoom, "0"
  * per tornare all'inizio; rotella del mouse per scorrere, Ctrl+rotella per lo
  * zoom, trascinamento col tasto sinistro per spostare la vista.
+ * La toolbar in alto offre ricerca (hash, branch o tag), zoom, aggiorna,
+ * pannello, filtro locale e azzera.
  */
 #include "config.h"
 #include "gitdata.h"
 #include "gui_open.h"
+#include "gui_search.h"
 #include "history.h"
 #include "layout.h"
 #include "render.h"
@@ -53,6 +56,7 @@
 #define PANEL_PT 12.0f
 #define STATUS_PT 12.0f
 #define PANEL_W 380
+#define TOOLBAR_H 44
 #define STATUS_H 24
 #define ZOOM_MIN 0.35
 #define ZOOM_MAX 4.0
@@ -64,6 +68,7 @@ typedef struct {
     const char *font;
     const char *screenshot;
     const char *select; /* --select HASH|BRANCH */
+    const char *search; /* --search HASH|BRANCH|TAG */
     const char *filter; /* --filter local|ancestors:BRANCH */
     int width;
     int height;
@@ -118,6 +123,8 @@ typedef struct {
     const char *repo;     /* per F5: ricaricare lo stesso repository */
     char *repo_owned;     /* copia di repo, sostituibile con un drag&drop */
     char notice[256];     /* ultimo messaggio (percorso non valido, ecc.) */
+    char search[128];     /* testo del campo di ricerca della toolbar */
+    bool search_focus;    /* true: il campo di ricerca riceve il testo */
     TTF_Font *font;       /* per misurare le etichette dopo un rebuild */
     LabelTex *ltex;       /* cache texture testo delle etichette */
     size_t ltex_count;
@@ -153,6 +160,8 @@ static void app_resize(Model *m, App *app);
 static void app_focus_commit(Model *m, App *app, size_t commit);
 static void app_select_commit(Model *m, App *app, size_t commit);
 static void app_select_branch(Model *m, App *app, size_t branch);
+static bool app_apply_search(Model *m, App *app, const char *query, char *err,
+                             size_t err_size);
 
 static const char *const g_font_candidates[] = {
     "C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf",
@@ -164,19 +173,24 @@ static void print_help(void)
 {
     printf("uso: gitgraph [--font PERCORSO] [--width N] [--height N]\n"
            "              [--headless] [--screenshot P] [--frames N]\n"
-           "              [--select HASH|BRANCH] [--filter local|ancestors:BRANCH]\n"
+           "              [--select HASH|BRANCH] [--search HASH|BRANCH|TAG]\n"
+           "              [--filter local|ancestors:BRANCH]\n"
            "              [--help] [percorso-repo]\n"
            "  percorso-repo  se assente: schermata iniziale con selezione cartella\n"
             "                 e drag&drop; in modalita' headless: directory corrente\n"
            "  --select       seleziona un commit (hash o prefisso) o un branch;\n"
            "                 col filtro deve restare visibile, altrimenti errore\n"
+           "  --search       come la ricerca della toolbar: branch, tag, hash o\n"
+           "                 prefisso di almeno 4 caratteri\n"
            "  --filter       vista filtrata: local (senza remoti) oppure\n"
            "                 ancestors:BRANCH (storia ancestrale del branch)\n"
            "comandi: click sinistro = seleziona, C = copia l'hash, Tab =\n"
            "         pannello, Esc = deseleziona (poi esce), R = senza remoti,\n"
            "         B = antenati del branch selezionato (di nuovo: tutti),\n"
            "         A = azzera selezione e filtri, F5 = ricarica il repo,\n"
-           "         frecce/rotella = scorrimento, Ctrl+rotella = zoom\n");
+           "         frecce/rotella = scorrimento, Ctrl+rotella = zoom\n"
+           "toolbar: campo ricerca (Invio per cercare), -, +, 1:1, Agg, Dett,\n"
+           "         Loc, Azz\n");
 }
 
 static float px(const View *v, double x)
@@ -186,7 +200,7 @@ static float px(const View *v, double x)
 
 static float py(const View *v, double y)
 {
-    return (float)((y - v->off_y) * ROW_H * v->zoom + MARGIN_Y);
+    return (float)((y - v->off_y) * ROW_H * v->zoom + MARGIN_Y + TOOLBAR_H);
 }
 
 #define LABEL_MIN_ZOOM 0.5f
@@ -828,7 +842,8 @@ static char *run_start_screen(SDL_Window *win, SDL_Renderer *ren,
 
 /* Sostituisce il modello aperto (drop di un'altra cartella). In caso di
  * errore lascia il grafo corrente e mostra il messaggio nella barra di stato. */
-static bool app_open_repo(Model *m, App *app, TTF_Font *font, const char *path)
+static bool app_open_repo(Model *m, App *app, SDL_Window *win, TTF_Font *font,
+                          const char *path)
 {
     char err[1024];
     Model next;
@@ -849,6 +864,10 @@ static bool app_open_repo(Model *m, App *app, TTF_Font *font, const char *path)
     app->view.zoom = 1.0;
     app->view.off_x = 0;
     app->view.off_y = 0;
+    app->search[0] = '\0';
+    if (app->search_focus && win)
+        SDL_StopTextInput(win);
+    app->search_focus = false;
     update_label_widths(&m->sc, font);
     app_resize(m, app);
     app->notice[0] = '\0';
@@ -933,7 +952,7 @@ static void app_resize(Model *m, App *app)
     app->view.width = app->win_w - (app->panel_on ? PANEL_W : 0);
     if (app->view.width < 100)
         app->view.width = 100;
-    app->view.height = app->win_h - STATUS_H;
+    app->view.height = app->win_h - TOOLBAR_H - STATUS_H;
     if (app->view.height < 1)
         app->view.height = 1;
     view_clamp(&app->view, m->sc.extent_x, m->sc.extent_y);
@@ -1111,7 +1130,79 @@ static void app_select_branch(Model *m, App *app, size_t branch)
     app_focus_commit(m, app, tip);
 }
 
-/* Applica --filter e --select al modello appena caricato. La selezione e' un
+static void app_zoom(Model *m, App *app, float factor)
+{
+    if (factor > 0.0f) {
+        app->view.zoom *= (double)factor;
+        app_resize(m, app);
+    }
+}
+
+/* Esegue una ricerca della toolbar: branch, tag, hash o prefisso. Scrive
+ * l'esito in err e in app->notice; in caso di errore la selezione corrente
+ * resta invariata. */
+static bool app_apply_search(Model *m, App *app, const char *query, char *err,
+                             size_t err_size)
+{
+    snprintf(app->search, sizeof app->search, "%s", query ? query : "");
+    GuiSearchResult r = gui_search_resolve(&m->data, &m->hist, app->search);
+    const char *shown = app->search;
+    char msg[256];
+    switch (r.status) {
+    case GUI_SEARCH_OK:
+        if (r.kind == GUI_SEARCH_BRANCH &&
+            r.branch < m->hist.branch_count) {
+            size_t tip = m->hist.branches[r.branch].tip_pos;
+            if (!render_has_commit(&m->sc, tip)) {
+                snprintf(msg, sizeof msg,
+                         "ricerca: '%s' non visibile con il filtro attivo",
+                         shown);
+                snprintf(err, err_size, "%s", msg);
+                snprintf(app->notice, sizeof app->notice, "%s", msg);
+                return false;
+            }
+            app_select_branch(m, app, r.branch);
+            app->notice[0] = '\0';
+            return true;
+        }
+        if (r.kind == GUI_SEARCH_COMMIT && r.commit < m->data.commit_count) {
+            if (!render_has_commit(&m->sc, r.commit)) {
+                snprintf(msg, sizeof msg,
+                         "ricerca: '%s' non visibile con il filtro attivo",
+                         shown);
+                snprintf(err, err_size, "%s", msg);
+                snprintf(app->notice, sizeof app->notice, "%s", msg);
+                return false;
+            }
+            app_select_commit(m, app, r.commit);
+            app->notice[0] = '\0';
+            return true;
+        }
+        break;
+    case GUI_SEARCH_EMPTY:
+        snprintf(msg, sizeof msg, "ricerca: testo vuoto");
+        break;
+    case GUI_SEARCH_TOO_SHORT:
+        snprintf(msg, sizeof msg,
+                 "ricerca: '%s' troppo corta (min 4 caratteri)", shown);
+        break;
+    case GUI_SEARCH_AMBIGUOUS:
+        snprintf(msg, sizeof msg, "ricerca: '%s' ambiguo (%zu commit)", shown,
+                 r.matches);
+        break;
+    case GUI_SEARCH_NOT_FOUND:
+    default:
+        snprintf(msg, sizeof msg, "ricerca: '%s' non trovato", shown);
+        break;
+    }
+    snprintf(err, err_size, "%s", msg);
+    snprintf(app->notice, sizeof app->notice, "%s", msg);
+    return false;
+}
+
+/* Applica --filter, --select e --search al modello appena caricato. La
+ * selezione e' un nome di branch, oppure un hash completo o un suo prefisso
+ * non ambiguo.
  * nome di branch, oppure un hash completo o un suo prefisso non ambiguo.
  * In caso di errore scrive in err: in modalita' interattiva viene mostrato
  * nella barra di stato invece di chiudere il programma. */
@@ -1167,6 +1258,10 @@ static bool app_prepare(Model *m, App *app, const Options *opt,
                      opt->select);
             return false;
         }
+    }
+    if (opt->search) {
+        if (!app_apply_search(m, app, opt->search, err, err_size))
+            return false;
     }
     return true;
 }
@@ -1333,7 +1428,8 @@ static float panel_label_col(TTF_Font *font, float content_w)
 static void draw_panel(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
 {
     float x = (float)(app->win_w - PANEL_W);
-    float h = (float)(app->win_h - STATUS_H);
+    float y0 = (float)TOOLBAR_H;
+    float h = (float)(app->win_h - TOOLBAR_H - STATUS_H);
     if (h < 1.0f)
         h = 1.0f;
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
@@ -1342,30 +1438,30 @@ static void draw_panel(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
     for (int k = 1; k <= 10; k++) {
         Uint8 a = (Uint8)(72 / k);
         SDL_SetRenderDrawColor(ren, 5, 7, 11, a);
-        SDL_FRect sh = { x - (float)k, 0.0f, 1.0f, h };
+        SDL_FRect sh = { x - (float)k, y0, 1.0f, h };
         SDL_RenderFillRect(ren, &sh);
     }
     SDL_SetRenderDrawColor(ren, 23, 26, 35, 255);
-    SDL_FRect bg = { x, 0, (float)PANEL_W, h };
+    SDL_FRect bg = { x, y0, (float)PANEL_W, h };
     SDL_RenderFillRect(ren, &bg);
     SDL_SetRenderDrawColor(ren, 29, 33, 45, 255);
-    SDL_FRect band = { x, 0, (float)PANEL_W, 42.0f };
+    SDL_FRect band = { x, y0, (float)PANEL_W, 42.0f };
     if (band.h > h)
         band.h = h;
     SDL_RenderFillRect(ren, &band);
     SDL_SetRenderDrawColor(ren, 56, 64, 84, 255);
-    SDL_RenderLine(ren, x, 41.5f, x + (float)PANEL_W, 41.5f);
+    SDL_RenderLine(ren, x, y0 + 41.5f, x + (float)PANEL_W, y0 + 41.5f);
     SDL_SetRenderDrawColor(ren, 78, 90, 116, 255);
-    SDL_RenderLine(ren, x, 0, x, h);
+    SDL_RenderLine(ren, x, y0, x, y0 + h);
     SDL_SetRenderDrawColor(ren, 42, 48, 64, 255);
-    SDL_RenderLine(ren, x - 1.0f, 0, x - 1.0f, h);
+    SDL_RenderLine(ren, x - 1.0f, y0, x - 1.0f, y0 + h);
     if (font) {
         TTF_SetFontStyle(font, TTF_STYLE_BOLD);
         TTF_SetFontSize(font, 12.0f);
         SDL_Color title = { 224, 231, 244, 255 };
-        draw_text(ren, font, x + 18.0f, 12.0f, "DETTAGLI", 8, title);
+        draw_text(ren, font, x + 18.0f, y0 + 12.0f, "DETTAGLI", 8, title);
         SDL_SetRenderDrawColor(ren, 112, 190, 160, 255);
-        SDL_FRect acc = { x + 18.0f, 31.0f, 34.0f, 2.0f };
+        SDL_FRect acc = { x + 18.0f, y0 + 31.0f, 34.0f, 2.0f };
         SDL_RenderFillRect(ren, &acc);
         TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
     }
@@ -1387,7 +1483,8 @@ static void draw_panel(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
                        "Tab: mostra/nascondi il pannello\n"
                        "Esc: deseleziona, poi esce\n");
 
-    SDL_Rect clip = { (int)x + 1, 42, PANEL_W - 2, (int)h - 42 };
+    SDL_Rect clip = { (int)x + 1, TOOLBAR_H + 42, PANEL_W - 2,
+                      (int)h - 42 };
     if (clip.h < 0)
         clip.h = 0;
     SDL_SetRenderClipRect(ren, &clip);
@@ -1395,8 +1492,8 @@ static void draw_panel(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
     float tx = x + 18.0f;
     float content_w = (float)PANEL_W - 36.0f;
     float col = panel_label_col(font, content_w);
-    float bottom = h - 10.0f;
-    float ty = 54.0f;
+    float bottom = y0 + h - 10.0f;
+    float ty = y0 + 54.0f;
     enum { MODE_NORMAL, MODE_MESSAGE, MODE_MOTIVO } mode = MODE_NORMAL;
     const char *p = text;
     while (*p && ty < bottom) {
@@ -1574,6 +1671,233 @@ static void draw_status(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
               strlen(line), fg);
 }
 
+typedef enum {
+    TB_NONE = 0,
+    TB_SEARCH,
+    TB_CLEAR,
+    TB_ZOOM_OUT,
+    TB_ZOOM_IN,
+    TB_ZOOM_RESET,
+    TB_RELOAD,
+    TB_PANEL,
+    TB_LOCAL,
+    TB_RESET
+} ToolbarAction;
+
+typedef struct {
+    SDL_FRect search;
+    SDL_FRect clear;
+    SDL_FRect btn[TB_RESET + 1];
+    bool vis[TB_RESET + 1];
+} ToolbarLayout;
+
+static float toolbar_btn_w(ToolbarAction a)
+{
+    switch (a) {
+    case TB_ZOOM_OUT:
+    case TB_ZOOM_IN:
+        return 30.0f;
+    case TB_ZOOM_RESET:
+    case TB_RELOAD:
+    case TB_LOCAL:
+    case TB_RESET:
+        return 42.0f;
+    case TB_PANEL:
+        return 48.0f;
+    default:
+        return 0.0f;
+    }
+}
+
+static const char *toolbar_btn_label(ToolbarAction a)
+{
+    switch (a) {
+    case TB_ZOOM_OUT: return "-";
+    case TB_ZOOM_IN: return "+";
+    case TB_ZOOM_RESET: return "1:1";
+    case TB_RELOAD: return "Agg";
+    case TB_PANEL: return "Dett";
+    case TB_LOCAL: return "Loc";
+    case TB_RESET: return "Azz";
+    default: return "";
+    }
+}
+
+/* Disposizione responsive della toolbar: il campo ricerca occupa lo spazio a
+ * sinistra, i pulsanti sono allineati a destra. Su finestre strette i pulsanti
+ * meno urgenti spariscono per primi, senza mai sovrapporsi alla ricerca. */
+static ToolbarLayout toolbar_layout(int win_w)
+{
+    ToolbarLayout tl;
+    memset(&tl, 0, sizeof tl);
+    for (int a = TB_ZOOM_OUT; a <= TB_RESET; a++)
+        tl.vis[a] = true;
+    static const int hide_order[] = { TB_ZOOM_RESET, TB_LOCAL, TB_RELOAD,
+                                      TB_RESET,     TB_ZOOM_OUT, TB_ZOOM_IN };
+    const float gap = 4.0f;
+    float bw = 0.0f;
+    int nbtn = 0;
+    for (;;) {
+        bw = 0.0f;
+        nbtn = 0;
+        for (int a = TB_ZOOM_OUT; a <= TB_RESET; a++) {
+            if (!tl.vis[a])
+                continue;
+            bw += toolbar_btn_w((ToolbarAction)a);
+            nbtn++;
+        }
+        float gaps = nbtn > 1 ? (float)(nbtn - 1) * gap : 0.0f;
+        if (20.0f + 8.0f + bw + gaps + 80.0f <= (float)win_w)
+            break;
+        bool hid = false;
+        for (size_t i = 0; i < sizeof hide_order / sizeof hide_order[0];
+             i++) {
+            int a = hide_order[i];
+            if (tl.vis[a]) {
+                tl.vis[a] = false;
+                hid = true;
+                break;
+            }
+        }
+        if (!hid)
+            break;
+    }
+    float gaps = nbtn > 1 ? (float)(nbtn - 1) * gap : 0.0f;
+    float sw = (float)win_w - 20.0f - 8.0f - bw - gaps;
+    if (sw < 60.0f)
+        sw = 60.0f;
+    tl.search = (SDL_FRect){ 10.0f, 8.0f, sw, 28.0f };
+    tl.clear = (SDL_FRect){ tl.search.x + tl.search.w - 23.0f,
+                            tl.search.y + 5.0f, 18.0f, 18.0f };
+    float rx = (float)win_w - 10.0f;
+    for (int a = TB_RESET; a >= TB_ZOOM_OUT; a--) {
+        if (!tl.vis[a])
+            continue;
+        float w = toolbar_btn_w((ToolbarAction)a);
+        rx -= w;
+        tl.btn[a] = (SDL_FRect){ rx, 8.0f, w, 28.0f };
+        rx -= gap;
+    }
+    return tl;
+}
+
+static ToolbarAction toolbar_hit(const ToolbarLayout *tl, const App *app,
+                                 float mx, float my)
+{
+    if (app->search[0] && point_in_rect(tl->clear, mx, my))
+        return TB_CLEAR;
+    if (point_in_rect(tl->search, mx, my))
+        return TB_SEARCH;
+    for (int a = TB_ZOOM_OUT; a <= TB_RESET; a++)
+        if (tl->vis[a] && point_in_rect(tl->btn[a], mx, my))
+            return (ToolbarAction)a;
+    return TB_NONE;
+}
+
+static void draw_toolbar(SDL_Renderer *ren, TTF_Font *font, App *app)
+{
+    ToolbarLayout tl = toolbar_layout(app->win_w);
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(ren, 24, 27, 36, 255);
+    SDL_FRect bg = { 0, 0, (float)app->win_w, (float)TOOLBAR_H };
+    SDL_RenderFillRect(ren, &bg);
+    SDL_SetRenderDrawColor(ren, 52, 60, 78, 255);
+    SDL_RenderLine(ren, 0, (float)TOOLBAR_H - 0.5f, (float)app->win_w,
+                   (float)TOOLBAR_H - 0.5f);
+
+    /* campo di ricerca */
+    if (app->search_focus)
+        SDL_SetRenderDrawColor(ren, 96, 176, 216, 255);
+    else
+        SDL_SetRenderDrawColor(ren, 58, 66, 84, 255);
+    fill_round_rect(ren, tl.search.x - 1.0f, tl.search.y - 1.0f,
+                    tl.search.w + 2.0f, tl.search.h + 2.0f, 7.0f);
+    SDL_SetRenderDrawColor(ren, 15, 17, 23, 255);
+    fill_round_rect(ren, tl.search.x, tl.search.y, tl.search.w, tl.search.h,
+                    6.0f);
+
+    if (font) {
+        TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
+        TTF_SetFontSize(font, 11.5f);
+        float inner_x = tl.search.x + 10.0f;
+        float avail = tl.search.w - 38.0f;
+        if (avail < 10.0f)
+            avail = 10.0f;
+        SDL_Rect clip = { (int)tl.search.x + 3, (int)tl.search.y + 2,
+                          (int)tl.search.w - 6, (int)tl.search.h - 4 };
+        SDL_SetRenderClipRect(ren, &clip);
+        if (app->search[0]) {
+            SDL_Color fg = { 226, 232, 244, 255 };
+            float tw = measure_text(font, app->search, strlen(app->search));
+            float tx = inner_x;
+            if (tw > avail)
+                tx = inner_x - (tw - avail);
+            draw_text(ren, font, tx, tl.search.y + 6.0f, app->search,
+                      strlen(app->search), fg);
+            if (app->search_focus) {
+                float cx = tx + tw + 2.0f;
+                if (cx > tl.search.x + tl.search.w - 26.0f)
+                    cx = tl.search.x + tl.search.w - 26.0f;
+                SDL_SetRenderDrawColor(ren, 142, 214, 242, 255);
+                SDL_RenderLine(ren, cx, tl.search.y + 7.0f, cx,
+                               tl.search.y + 21.0f);
+            }
+        } else {
+            SDL_Color ph = { 108, 118, 138, 255 };
+            const char *hint = "cerca hash, branch o tag";
+            draw_text(ren, font, inner_x, tl.search.y + 6.0f, hint,
+                      strlen(hint), ph);
+            if (app->search_focus) {
+                SDL_SetRenderDrawColor(ren, 142, 214, 242, 255);
+                SDL_RenderLine(ren, inner_x, tl.search.y + 7.0f, inner_x,
+                               tl.search.y + 21.0f);
+            }
+        }
+        SDL_SetRenderClipRect(ren, NULL);
+        if (app->search[0]) {
+            SDL_Color xc = { 156, 168, 190, 255 };
+            TTF_SetFontSize(font, 11.0f);
+            float tw = measure_text(font, "x", 1);
+            draw_text(ren, font, tl.clear.x + (tl.clear.w - tw) / 2.0f,
+                      tl.clear.y + 2.0f, "x", 1, xc);
+        }
+
+        for (int a = TB_ZOOM_OUT; a <= TB_RESET; a++) {
+            if (!tl.vis[a])
+                continue;
+            bool active = (a == TB_PANEL && app->panel_on) ||
+                          (a == TB_LOCAL &&
+                           app->filter != FILTER_NONE);
+            if (active) {
+                SDL_SetRenderDrawColor(ren, 88, 156, 188, 255);
+                fill_round_rect(ren, tl.btn[a].x - 1.0f, tl.btn[a].y - 1.0f,
+                                tl.btn[a].w + 2.0f, tl.btn[a].h + 2.0f,
+                                6.0f);
+                SDL_SetRenderDrawColor(ren, 34, 62, 78, 255);
+                fill_round_rect(ren, tl.btn[a].x, tl.btn[a].y, tl.btn[a].w,
+                                tl.btn[a].h, 5.0f);
+            } else {
+                SDL_SetRenderDrawColor(ren, 58, 66, 84, 255);
+                fill_round_rect(ren, tl.btn[a].x - 1.0f, tl.btn[a].y - 1.0f,
+                                tl.btn[a].w + 2.0f, tl.btn[a].h + 2.0f,
+                                6.0f);
+                SDL_SetRenderDrawColor(ren, 31, 36, 48, 255);
+                fill_round_rect(ren, tl.btn[a].x, tl.btn[a].y, tl.btn[a].w,
+                                tl.btn[a].h, 5.0f);
+            }
+            const char *lab = toolbar_btn_label((ToolbarAction)a);
+            TTF_SetFontStyle(font, TTF_STYLE_BOLD);
+            TTF_SetFontSize(font, 10.5f);
+            float lw = measure_text(font, lab, strlen(lab));
+            SDL_Color lc = active ? (SDL_Color){ 228, 246, 252, 255 }
+                                  : (SDL_Color){ 198, 208, 226, 255 };
+            draw_text(ren, font, tl.btn[a].x + (tl.btn[a].w - lw) / 2.0f,
+                      tl.btn[a].y + 7.0f, lab, strlen(lab), lc);
+        }
+        TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
+    }
+}
+
 static void draw_frame(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
 {
     const View *v = &app->view;
@@ -1708,18 +2032,115 @@ static void draw_frame(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
     if (app->panel_on)
         draw_panel(ren, font, m, app);
     draw_status(ren, font, m, app);
+    draw_toolbar(ren, font, app);
 }
 
-/* Click sinistro senza trascinamento: commit, etichetta o vuoto. */
-static void handle_click(Model *m, App *app, float mx, float my)
+static void app_set_search_focus(App *app, SDL_Window *win, bool on)
 {
+    if (app->search_focus == on)
+        return;
+    app->search_focus = on;
+    if (win) {
+        if (on)
+            SDL_StartTextInput(win);
+        else
+            SDL_StopTextInput(win);
+    }
+}
+
+static void search_append(App *app, const char *text)
+{
+    if (!text)
+        return;
+    size_t used = strlen(app->search);
+    size_t add = strlen(text);
+    if (used + add >= sizeof app->search)
+        return;
+    memcpy(app->search + used, text, add + 1);
+}
+
+static void search_backspace(App *app)
+{
+    size_t n = strlen(app->search);
+    if (n == 0)
+        return;
+    n--;
+    while (n > 0 && ((unsigned char)app->search[n] & 0xC0) == 0x80)
+        n--;
+    app->search[n] = '\0';
+}
+
+static void handle_toolbar_click(Model *m, App *app, SDL_Window *win,
+                                 ToolbarAction act)
+{
+    switch (act) {
+    case TB_SEARCH:
+        app_set_search_focus(app, win, true);
+        return;
+    case TB_CLEAR:
+        app->search[0] = '\0';
+        app->notice[0] = '\0';
+        app_set_search_focus(app, win, true);
+        return;
+    default:
+        app_set_search_focus(app, win, false);
+        break;
+    }
+    switch (act) {
+    case TB_ZOOM_OUT:
+        app_zoom(m, app, 1.0f / 1.1f);
+        break;
+    case TB_ZOOM_IN:
+        app_zoom(m, app, 1.1f);
+        break;
+    case TB_ZOOM_RESET:
+        app->view.zoom = 1.0;
+        app_resize(m, app);
+        break;
+    case TB_RELOAD:
+        app_reload(m, app);
+        break;
+    case TB_PANEL:
+        app->panel_on = !app->panel_on;
+        app_resize(m, app);
+        break;
+    case TB_LOCAL:
+        app_apply_filter(m, app,
+                         app->filter == FILTER_LOCAL ? FILTER_NONE
+                                                     : FILTER_LOCAL,
+                         NO_IDX);
+        break;
+    case TB_RESET:
+        app_reset(m, app);
+        app->search[0] = '\0';
+        app->notice[0] = '\0';
+        break;
+    default:
+        break;
+    }
+}
+
+/* Click sinistro senza trascinamento: toolbar, commit, etichetta o vuoto. */
+static void handle_click(Model *m, App *app, SDL_Window *win, float mx,
+                         float my)
+{
+    if (my < (float)TOOLBAR_H) {
+        ToolbarLayout tl = toolbar_layout(app->win_w);
+        ToolbarAction act = toolbar_hit(&tl, app, mx, my);
+        if (act != TB_NONE)
+            handle_toolbar_click(m, app, win, act);
+        else
+            app_set_search_focus(app, win, false);
+        return;
+    }
+    app_set_search_focus(app, win, false);
     if (app->panel_on && mx >= (float)(app->win_w - PANEL_W))
         return; /* il pannello non seleziona */
     if (my >= (float)(app->win_h - STATUS_H))
         return; /* la barra di stato non seleziona */
     const View *v = &app->view;
     double sx = (mx - MARGIN_X) / (LANE_W * v->zoom) + v->off_x;
-    double sy = (my - MARGIN_Y) / (ROW_H * v->zoom) + v->off_y;
+    double sy = (my - MARGIN_Y - TOOLBAR_H) / (ROW_H * v->zoom) + v->off_y;
     double rx = (DOT_R + 5.0) / (LANE_W * v->zoom);
     double ry = (DOT_R + 5.0) / (ROW_H * v->zoom);
     size_t ci = render_commit_at(&m->sc, sx, sy, rx, ry);
@@ -1744,9 +2165,25 @@ static void handle_click(Model *m, App *app, float mx, float my)
 }
 
 static void handle_key(const SDL_KeyboardEvent *k, Model *m, App *app,
-                       bool *running)
+                       SDL_Window *win, bool *running)
 {
     View *v = &app->view;
+    if (app->search_focus) {
+        if (k->key == SDLK_ESCAPE) {
+            app_set_search_focus(app, win, false);
+        } else if (k->key == SDLK_RETURN || k->key == SDLK_KP_ENTER) {
+            char err[256];
+            if (app_apply_search(m, app, app->search, err, sizeof err))
+                app_set_search_focus(app, win, false);
+        } else if (k->key == SDLK_BACKSPACE) {
+            search_backspace(app);
+            app->notice[0] = '\0';
+        } else if (k->key == SDLK_DELETE) {
+            app->search[0] = '\0';
+            app->notice[0] = '\0';
+        }
+        return;
+    }
     if (k->key == SDLK_ESCAPE) {
         if (app->sel_active)
             app_clear_selection(app);
@@ -1802,9 +2239,9 @@ static void handle_key(const SDL_KeyboardEvent *k, Model *m, App *app,
         v->off_y = 1e9;
     else if (k->key == SDLK_PLUS || k->key == SDLK_EQUALS ||
              k->key == SDLK_KP_PLUS)
-        v->zoom *= 1.1;
+        app_zoom(m, app, 1.1f);
     else if (k->key == SDLK_MINUS || k->key == SDLK_KP_MINUS)
-        v->zoom /= 1.1;
+        app_zoom(m, app, 1.0f / 1.1f);
     else if (k->key == SDLK_0) {
         v->zoom = 1.0;
         v->off_x = 0;
@@ -1833,6 +2270,8 @@ int main(int argc, char **argv)
             opt.screenshot = argv[++i];
         else if (strcmp(argv[i], "--select") == 0 && i + 1 < argc)
             opt.select = argv[++i];
+        else if (strcmp(argv[i], "--search") == 0 && i + 1 < argc)
+            opt.search = argv[++i];
         else if (strcmp(argv[i], "--filter") == 0 && i + 1 < argc)
             opt.filter = argv[++i];
         else if (strcmp(argv[i], "--headless") == 0)
@@ -2020,11 +2459,16 @@ int main(int argc, char **argv)
             do {
                 if (ev.type == SDL_EVENT_QUIT)
                     running = false;
-                else if (ev.type == SDL_EVENT_KEY_DOWN) {
-                    if (ev.key.key == SDLK_F5) {
+                else if (ev.type == SDL_EVENT_TEXT_INPUT) {
+                    if (app.search_focus) {
+                        search_append(&app, ev.text.text);
+                        app.notice[0] = '\0';
+                    }
+                } else if (ev.type == SDL_EVENT_KEY_DOWN) {
+                    if (ev.key.key == SDLK_F5 && !app.search_focus) {
                         app_reload(&m, &app);
                     } else {
-                        handle_key(&ev.key, &m, &app, &running);
+                        handle_key(&ev.key, &m, &app, win, &running);
                     }
                 } else if (ev.type == SDL_EVENT_DROP_FILE && ev.drop.data) {
                     /* Un drop non e' un pan: interrompe un trascinamento
@@ -2042,7 +2486,7 @@ int main(int argc, char **argv)
                     dragging = false;
                     moved = false;
                     if (queued_root) {
-                        app_open_repo(&m, &app, font, queued_root);
+                        app_open_repo(&m, &app, win, font, queued_root);
                         free(queued_root);
                         queued_root = NULL;
                     }
@@ -2057,14 +2501,15 @@ int main(int argc, char **argv)
                     }
                 } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
                            ev.button.button == SDL_BUTTON_LEFT) {
-                    dragging = true;
+                    dragging = ev.button.y >= (float)TOOLBAR_H;
                     moved = false;
                     down_x = last_x = ev.button.x;
                     down_y = last_y = ev.button.y;
                 } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP &&
                            ev.button.button == SDL_BUTTON_LEFT) {
-                    if (dragging && !moved)
-                        handle_click(&m, &app, ev.button.x, ev.button.y);
+                    if (!moved)
+                        handle_click(&m, &app, win, ev.button.x,
+                                     ev.button.y);
                     dragging = false;
                 } else if (ev.type == SDL_EVENT_MOUSE_MOTION && dragging) {
                     if (fabsf(ev.motion.x - down_x) > 3.0f ||
@@ -2087,6 +2532,9 @@ int main(int argc, char **argv)
     }
 
 cleanup:
+    if (app.search_focus && win)
+        SDL_StopTextInput(win);
+    app.search_focus = false;
     label_cache_clear(&app);
     if (model_ok)
         model_free(&m);
