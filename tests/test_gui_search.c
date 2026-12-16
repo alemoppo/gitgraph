@@ -27,6 +27,11 @@ static int g_fail = 0;
         }                                                               \
     } while (0)
 
+static bool skip_commit(size_t commit, void *ctx)
+{
+    return commit != *(const size_t *)ctx;
+}
+
 int main(void)
 {
     static const char *const hashes[5] = {
@@ -146,6 +151,113 @@ int main(void)
     r = gui_search_resolve(&empty, &empty_hist, "  ");
     CHECK(r.status == GUI_SEARCH_EMPTY,
           "ricerca: modello vuoto con spazi non vuoto");
+
+    /* ricerca nei messaggi e nell'autore, senza distinzione di maiuscole */
+    static const char *const msgs[5] = {
+        "Fix parser UTF-8\nseconda riga",
+        "fix README",
+        "chore: pulizia",
+        "Fix parser di nuovo",
+        "aggiornamento",
+    };
+    static const char *const authors[5] = {
+        "Alice",
+        "Bob",
+        "Alice",
+        "Carol",
+        "Bob",
+    };
+    GitCommit mcommits[5];
+    memset(mcommits, 0, sizeof mcommits);
+    for (size_t i = 0; i < 5; i++) {
+        mcommits[i].message = (char *)msgs[i];
+        mcommits[i].author = (char *)authors[i];
+    }
+    GitData mdata;
+    memset(&mdata, 0, sizeof mdata);
+    mdata.commits = mcommits;
+    mdata.commit_count = 5;
+
+    CHECK(gui_search_message_matches(&mcommits[0], "FIX PARSER"),
+          "messaggi: minuscole/maiuscole non ignorate");
+    CHECK(gui_search_message_matches(&mcommits[0], "  parser  "),
+          "messaggi: spazi ai bordi non ignorati");
+    CHECK(gui_search_message_matches(&mcommits[1], "readme"),
+          "messaggi: substring non trovata");
+    CHECK(gui_search_message_matches(&mcommits[2], "ALICE"),
+          "messaggi: autore non cercato");
+    CHECK(!gui_search_message_matches(&mcommits[2], "parser"),
+          "messaggi: falso positivo");
+    CHECK(!gui_search_message_matches(&mcommits[0], "x"),
+          "messaggi: query di un carattere accettata");
+    CHECK(!gui_search_message_matches(&mcommits[0], "   "),
+          "messaggi: query vuota accettata");
+    CHECK(!gui_search_message_matches(&mcommits[0], NULL),
+          "messaggi: query NULL accettata");
+    CHECK(!gui_search_message_matches(NULL, "fix"),
+          "messaggi: commit NULL accettato");
+    GitCommit null_fields;
+    memset(&null_fields, 0, sizeof null_fields);
+    CHECK(!gui_search_message_matches(&null_fields, "fix"),
+          "messaggi: commit con campi NULL accettato");
+
+    /* byte UTF-8: il confronto resta sui byte, senza normalizzare maiuscole
+     * non ASCII; non deve leggere oltre il terminatore. */
+    GitCommit utf8_commit;
+    memset(&utf8_commit, 0, sizeof utf8_commit);
+    utf8_commit.message = (char *)"terza revisione: \xC3\xA0" "ccenti";
+    utf8_commit.author = (char *)"Test User";
+    CHECK(gui_search_message_matches(&utf8_commit,
+                                     " \xC3\xA0" "ccenti"),
+          "messaggi: substring UTF-8 valida non trovata");
+    CHECK(!gui_search_message_matches(&utf8_commit, "\xC3\x80" "ccenti"),
+          "messaggi: maiuscola non ASCII normalizzata in modo imprevisto");
+    CHECK(!gui_search_message_matches(&utf8_commit, "\xC3"),
+          "messaggi: byte UTF-8 isolato accettato");
+    CHECK(!gui_search_message_matches(&utf8_commit, "\xFF\xFE"),
+          "messaggi: byte non validi hanno dato un falso positivo");
+
+    size_t hits[8] = { 99, 99, 99, 99, 99, 99, 99, 99 };
+    size_t n = gui_search_message_collect(&mdata, "FIX parser", NULL, NULL,
+                                          hits, 8);
+    CHECK(n == 2 && hits[0] == 0 && hits[1] == 3,
+          "messaggi: raccolta nell'ordine di GitData errata (%zu)", n);
+    n = gui_search_message_collect(&mdata, "alice", NULL, NULL, hits, 8);
+    CHECK(n == 2 && hits[0] == 0 && hits[1] == 2,
+          "messaggi: raccolta per autore errata (%zu)", n);
+    n = gui_search_message_collect(&mdata, "fix", NULL, NULL, hits, 1);
+    CHECK(n == 3 && hits[0] == 0,
+          "messaggi: cap della raccolta non rispettato (%zu)", n);
+    n = gui_search_message_collect(&mdata, "fix", NULL, NULL, NULL, 0);
+    CHECK(n == 3, "messaggi: conteggio senza buffer errato (%zu)", n);
+    size_t skip = 0;
+    n = gui_search_message_collect(&mdata, "fix", skip_commit, &skip, hits, 8);
+    CHECK(n == 2 && hits[0] == 1 && hits[1] == 3,
+          "messaggi: filtro di visibilita' non applicato (%zu)", n);
+    n = gui_search_message_collect(&mdata, "non-esiste", NULL, NULL, hits, 8);
+    CHECK(n == 0, "messaggi: query inesistente ha corrispondenze");
+    GitData mempty;
+    memset(&mempty, 0, sizeof mempty);
+    n = gui_search_message_collect(&mempty, "fix", NULL, NULL, hits, 8);
+    CHECK(n == 0, "messaggi: modello vuoto ha corrispondenze");
+    n = gui_search_message_collect(NULL, "fix", NULL, NULL, hits, 8);
+    CHECK(n == 0, "messaggi: data NULL ha corrispondenze");
+
+    /* navigazione circolare fra i risultati */
+    CHECK(gui_search_step_index(0, 3, 1) == 1,
+          "navigazione: successivo da 0 errato");
+    CHECK(gui_search_step_index(2, 3, 1) == 0,
+          "navigazione: successivo circolare errato");
+    CHECK(gui_search_step_index(0, 3, -1) == 2,
+          "navigazione: precedente circolare errato");
+    CHECK(gui_search_step_index(1, 3, -1) == 0,
+          "navigazione: precedente errato");
+    CHECK(gui_search_step_index(5, 1, 1) == 0,
+          "navigazione: risultato unico errato");
+    CHECK(gui_search_step_index(5, 0, 1) == 0,
+          "navigazione: nessun risultato errato");
+    CHECK(gui_search_step_index(9, 3, 1) == 1,
+          "navigazione: indice fuori intervallo errato");
 
     strmap_free(map);
     if (g_fail > 0) {

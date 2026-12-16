@@ -125,6 +125,9 @@ typedef struct {
     char notice[256];     /* ultimo messaggio (percorso non valido, ecc.) */
     char search[128];     /* testo del campo di ricerca della toolbar */
     bool search_focus;    /* true: il campo di ricerca riceve il testo */
+    size_t *search_hits;  /* commit dei risultati della ricerca messaggi */
+    size_t search_hit_count;
+    size_t search_hit_pos; /* indice del risultato corrente in search_hits */
     TTF_Font *font;       /* per misurare le etichette dopo un rebuild */
     LabelTex *ltex;       /* cache texture testo delle etichette */
     size_t ltex_count;
@@ -156,6 +159,7 @@ static void picker_release(Picker *p);
 static bool model_load(Model *m, const char *repo, char *err, size_t err_size);
 static void model_free(Model *m);
 static void app_clear_selection(App *app);
+static void app_clear_search_hits(App *app);
 static void app_resize(Model *m, App *app);
 static void app_focus_commit(Model *m, App *app, size_t commit);
 static void app_select_commit(Model *m, App *app, size_t commit);
@@ -173,7 +177,8 @@ static void print_help(void)
 {
     printf("uso: gitgraph [--font PERCORSO] [--width N] [--height N]\n"
            "              [--headless] [--screenshot P] [--frames N]\n"
-           "              [--select HASH|BRANCH] [--search HASH|BRANCH|TAG]\n"
+           "              [--select HASH|BRANCH]\n"
+           "              [--search TESTO]\n"
            "              [--filter local|ancestors:BRANCH]\n"
            "              [--help] [percorso-repo]\n"
            "  percorso-repo  se assente: schermata iniziale con selezione cartella\n"
@@ -181,13 +186,16 @@ static void print_help(void)
            "  --select       seleziona un commit (hash o prefisso) o un branch;\n"
            "                 col filtro deve restare visibile, altrimenti errore\n"
            "  --search       come la ricerca della toolbar: branch, tag, hash o\n"
-           "                 prefisso di almeno 4 caratteri\n"
+           "                 prefisso di almeno 4 caratteri; altrimenti testo in\n"
+           "                 messaggio/autore (almeno 2 caratteri)\n"
            "  --filter       vista filtrata: local (senza remoti) oppure\n"
            "                 ancestors:BRANCH (storia ancestrale del branch)\n"
            "comandi: click sinistro = seleziona, C = copia l'hash, Tab =\n"
            "         pannello, Esc = deseleziona (poi esce), R = senza remoti,\n"
            "         B = antenati del branch selezionato (di nuovo: tutti),\n"
            "         A = azzera selezione e filtri, F5 = ricarica il repo,\n"
+           "         F3/Shift+F3 o Invio = risultato di ricerca successivo/\n"
+           "         precedente,\n"
            "         frecce/rotella = scorrimento, Ctrl+rotella = zoom\n"
            "toolbar: campo ricerca (Invio per cercare), -, +, 1:1, Agg, Dett,\n"
            "         Loc, Azz\n");
@@ -859,6 +867,7 @@ static bool app_open_repo(Model *m, App *app, SDL_Window *win, TTF_Font *font,
     app->repo_owned = owned;
     app->repo = app->repo_owned;
     app_clear_selection(app);
+    app_clear_search_hits(app);
     app->filter = FILTER_NONE;
     app->filter_branch = NO_IDX;
     app->view.zoom = 1.0;
@@ -945,6 +954,14 @@ static void app_clear_selection(App *app)
     app->sel_branch = NO_IDX;
 }
 
+static void app_clear_search_hits(App *app)
+{
+    free(app->search_hits);
+    app->search_hits = NULL;
+    app->search_hit_count = 0;
+    app->search_hit_pos = 0;
+}
+
 /* Riporta l'area del grafo alla larghezza della finestra (il pannello, se
  * acceso, toglie PANEL_W) e corregge lo scorrimento. */
 static void app_resize(Model *m, App *app)
@@ -1027,6 +1044,7 @@ static void app_apply_filter(Model *m, App *app, FilterKind kind, size_t branch)
 {
     app->filter = kind;
     app->filter_branch = (kind == FILTER_ANCESTORS) ? branch : NO_IDX;
+    app_clear_search_hits(app);
     scene_rebuild(m, app);
     if (app->sel_active && !render_has_commit(&m->sc, app->sel_commit))
         app_clear_selection(app);
@@ -1036,6 +1054,7 @@ static void app_apply_filter(Model *m, App *app, FilterKind kind, size_t branch)
 static void app_reset(Model *m, App *app)
 {
     app_clear_selection(app);
+    app_clear_search_hits(app);
     app->filter = FILTER_NONE;
     app->filter_branch = NO_IDX;
     scene_rebuild(m, app);
@@ -1071,6 +1090,7 @@ static bool app_reload(Model *m, App *app)
     model_free(m);
     *m = next;
     app_clear_selection(app);
+    app_clear_search_hits(app);
     app->filter = FILTER_NONE;
     app->filter_branch = NO_IDX;
     if (kind == FILTER_LOCAL) {
@@ -1138,13 +1158,74 @@ static void app_zoom(Model *m, App *app, float factor)
     }
 }
 
-/* Esegue una ricerca della toolbar: branch, tag, hash o prefisso. Scrive
- * l'esito in err e in app->notice; in caso di errore la selezione corrente
- * resta invariata. */
+static bool search_visible_commit(size_t commit, void *ctx)
+{
+    return render_has_commit((const Render *)ctx, commit);
+}
+
+static void search_set_hit_notice(Model *m, App *app)
+{
+    if (!app->search_hits || app->search_hit_pos >= app->search_hit_count)
+        return;
+    size_t ci = app->search_hits[app->search_hit_pos];
+    if (ci >= m->data.commit_count)
+        return;
+    const GitCommit *c = &m->data.commits[ci];
+    char sh[16];
+    gitdata_short_hash(c->hash, 7, sh);
+    const char *msg = c->message ? c->message : "";
+    char preview[48];
+    size_t max = sizeof preview - 4;
+    size_t p = 0;
+    while (p < max && msg[p] && msg[p] != '\n' && msg[p] != '\r')
+        p++;
+    bool cut = msg[p] && msg[p] != '\n' && msg[p] != '\r';
+    if (cut) {
+        while (p > 0 && ((unsigned char)msg[p] & 0xC0) == 0x80)
+            p--;
+        memcpy(preview, msg, p);
+        memcpy(preview + p, "...", 3);
+        p += 3;
+    } else {
+        memcpy(preview, msg, p);
+    }
+    preview[p] = '\0';
+    snprintf(app->notice, sizeof app->notice,
+             "ricerca: [%zu/%zu] %s %s (F3/Shift+F3)",
+             app->search_hit_pos + 1, app->search_hit_count, sh, preview);
+}
+
+static void app_show_search_hit(Model *m, App *app)
+{
+    if (!app->search_hits || app->search_hit_pos >= app->search_hit_count)
+        return;
+    size_t ci = app->search_hits[app->search_hit_pos];
+    if (ci >= m->data.commit_count || !render_has_commit(&m->sc, ci))
+        return;
+    app_select_commit(m, app, ci);
+    search_set_hit_notice(m, app);
+}
+
+/* Naviga circolarmente fra i risultati della ricerca messaggi: dir > 0
+ * successivo, dir < 0 precedente. */
+static bool app_step_search(Model *m, App *app, int dir)
+{
+    if (!app->search_hits || app->search_hit_count == 0)
+        return false;
+    app->search_hit_pos =
+        gui_search_step_index(app->search_hit_pos, app->search_hit_count, dir);
+    app_show_search_hit(m, app);
+    return true;
+}
+
+/* Esegue una ricerca della toolbar: branch, tag, hash o prefisso e, se non
+ * corrisponde nulla, testo in messaggio/autore. Scrive l'esito in err e in
+ * app->notice; in caso di errore la selezione corrente resta invariata. */
 static bool app_apply_search(Model *m, App *app, const char *query, char *err,
                              size_t err_size)
 {
     snprintf(app->search, sizeof app->search, "%s", query ? query : "");
+    app_clear_search_hits(app);
     GuiSearchResult r = gui_search_resolve(&m->data, &m->hist, app->search);
     const char *shown = app->search;
     char msg[256];
@@ -1182,15 +1263,42 @@ static bool app_apply_search(Model *m, App *app, const char *query, char *err,
     case GUI_SEARCH_EMPTY:
         snprintf(msg, sizeof msg, "ricerca: testo vuoto");
         break;
-    case GUI_SEARCH_TOO_SHORT:
-        snprintf(msg, sizeof msg,
-                 "ricerca: '%s' troppo corta (min 4 caratteri)", shown);
-        break;
     case GUI_SEARCH_AMBIGUOUS:
         snprintf(msg, sizeof msg, "ricerca: '%s' ambiguo (%zu commit)", shown,
                  r.matches);
         break;
-    case GUI_SEARCH_NOT_FOUND:
+    case GUI_SEARCH_TOO_SHORT:
+    case GUI_SEARCH_NOT_FOUND: {
+        size_t visible = gui_search_message_collect(
+            &m->data, shown, search_visible_commit, (void *)&m->sc, NULL, 0);
+        if (visible > 0) {
+            size_t *hits = xmalloc(visible * sizeof *hits);
+            size_t got = gui_search_message_collect(
+                &m->data, shown, search_visible_commit, (void *)&m->sc, hits,
+                visible);
+            if (got > 0) {
+                app->search_hits = hits;
+                app->search_hit_count = got;
+                app->search_hit_pos = 0;
+                app_show_search_hit(m, app);
+                return true;
+            }
+            free(hits);
+        }
+        size_t all = gui_search_message_collect(&m->data, shown, NULL, NULL,
+                                                NULL, 0);
+        if (all > 0) {
+            snprintf(msg, sizeof msg,
+                     "ricerca: '%s' non visibile con il filtro attivo",
+                     shown);
+        } else if (r.status == GUI_SEARCH_TOO_SHORT) {
+            snprintf(msg, sizeof msg,
+                     "ricerca: '%s' troppo corta (min 4 caratteri)", shown);
+        } else {
+            snprintf(msg, sizeof msg, "ricerca: '%s' non trovato", shown);
+        }
+        break;
+    }
     default:
         snprintf(msg, sizeof msg, "ricerca: '%s' non trovato", shown);
         break;
@@ -1203,7 +1311,6 @@ static bool app_apply_search(Model *m, App *app, const char *query, char *err,
 /* Applica --filter, --select e --search al modello appena caricato. La
  * selezione e' un nome di branch, oppure un hash completo o un suo prefisso
  * non ambiguo.
- * nome di branch, oppure un hash completo o un suo prefisso non ambiguo.
  * In caso di errore scrive in err: in modalita' interattiva viene mostrato
  * nella barra di stato invece di chiudere il programma. */
 static bool app_prepare(Model *m, App *app, const Options *opt,
@@ -1844,7 +1951,7 @@ static void draw_toolbar(SDL_Renderer *ren, TTF_Font *font, App *app)
             }
         } else {
             SDL_Color ph = { 108, 118, 138, 255 };
-            const char *hint = "cerca hash, branch o tag";
+            const char *hint = "cerca hash, branch, tag o messaggio";
             draw_text(ren, font, inner_x, tl.search.y + 6.0f, hint,
                       strlen(hint), ph);
             if (app->search_focus) {
@@ -2057,6 +2164,7 @@ static void search_append(App *app, const char *text)
     if (used + add >= sizeof app->search)
         return;
     memcpy(app->search + used, text, add + 1);
+    app_clear_search_hits(app);
 }
 
 static void search_backspace(App *app)
@@ -2068,6 +2176,7 @@ static void search_backspace(App *app)
     while (n > 0 && ((unsigned char)app->search[n] & 0xC0) == 0x80)
         n--;
     app->search[n] = '\0';
+    app_clear_search_hits(app);
 }
 
 static void handle_toolbar_click(Model *m, App *app, SDL_Window *win,
@@ -2080,6 +2189,7 @@ static void handle_toolbar_click(Model *m, App *app, SDL_Window *win,
     case TB_CLEAR:
         app->search[0] = '\0';
         app->notice[0] = '\0';
+        app_clear_search_hits(app);
         app_set_search_focus(app, win, true);
         return;
     default:
@@ -2181,7 +2291,16 @@ static void handle_key(const SDL_KeyboardEvent *k, Model *m, App *app,
         } else if (k->key == SDLK_DELETE) {
             app->search[0] = '\0';
             app->notice[0] = '\0';
+            app_clear_search_hits(app);
         }
+        return;
+    }
+    if (k->key == SDLK_F3) {
+        app_step_search(m, app, (k->mod & SDL_KMOD_SHIFT) ? -1 : 1);
+        return;
+    }
+    if (k->key == SDLK_RETURN || k->key == SDLK_KP_ENTER) {
+        app_step_search(m, app, 1);
         return;
     }
     if (k->key == SDLK_ESCAPE) {
@@ -2535,6 +2654,7 @@ cleanup:
     if (app.search_focus && win)
         SDL_StopTextInput(win);
     app.search_focus = false;
+    app_clear_search_hits(&app);
     label_cache_clear(&app);
     if (model_ok)
         model_free(&m);

@@ -66,6 +66,49 @@ run_ok("prefix" "${main_prefix}")
 run_fail("short" "abc" "troppo corta")
 run_fail("missing" "non-esiste-xyz" "non trovato")
 
+# Ricerca nel messaggio/autore del commit (testo, non hash/branch/tag).
+run_ok("message" "prima revisione")
+run_ok("message_ci" "PRIMA REVISIONE")
+run_ok("message_multi" "lavoro")
+run_ok("message_author" "Test User")
+
+# Un messaggio presente nel repository ma nascosto dal filtro attivo deve
+# segnalarlo, senza selezionare un commit invisibile.
+execute_process(
+    COMMAND "${GITGRAPH}" --headless --frames 1 --filter ancestors:main
+            --search "ORF1" "${REPO}"
+    RESULT_VARIABLE rc
+    OUTPUT_VARIABLE out
+    ERROR_VARIABLE err)
+if(rc EQUAL 0)
+    message(FATAL_ERROR "ricerca messaggio con filtro: doveva fallire")
+endif()
+string(FIND "${err}" "non visibile con il filtro attivo" pos)
+if(pos EQUAL -1)
+    message(FATAL_ERROR
+            "ricerca messaggio con filtro: messaggio errato: ${err}")
+endif()
+
+# Caso misto: alcuni commit con "lavoro" sono visibili fra gli antenati di
+# main, altri no; la ricerca deve riuscire usando solo quelli visibili.
+execute_process(
+    COMMAND "${GITGRAPH}" --headless --frames 1 --filter ancestors:main
+            --search "lavoro"
+            --screenshot "${BUILD_DIR}/gui_search_message_filter.bmp"
+            "${REPO}"
+    RESULT_VARIABLE rc
+    OUTPUT_VARIABLE out
+    ERROR_VARIABLE err)
+if(NOT rc EQUAL 0)
+    message(FATAL_ERROR
+            "ricerca messaggio con filtro misto: fallita (${rc}): ${out} ${err}")
+endif()
+string(FIND "${out}" "screenshot:" pos)
+if(pos EQUAL -1)
+    message(FATAL_ERROR
+            "ricerca messaggio con filtro misto: screenshot non disegnato")
+endif()
+
 execute_process(
     COMMAND "${GITGRAPH}" --headless --frames 1 --filter ancestors:main
             --search branch2 "${REPO}"
