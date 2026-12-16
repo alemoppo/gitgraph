@@ -198,7 +198,7 @@ static void print_help(void)
            "         precedente,\n"
            "         frecce/rotella = scorrimento, Ctrl+rotella = zoom\n"
            "toolbar: campo ricerca (Invio per cercare), -, +, 1:1, Agg, Dett,\n"
-           "         Loc, Azz\n");
+           "         Loc, Azz; risultati cliccabili nel pannello\n");
 }
 
 static float px(const View *v, double x)
@@ -1173,23 +1173,8 @@ static void search_set_hit_notice(Model *m, App *app)
     const GitCommit *c = &m->data.commits[ci];
     char sh[16];
     gitdata_short_hash(c->hash, 7, sh);
-    const char *msg = c->message ? c->message : "";
     char preview[48];
-    size_t max = sizeof preview - 4;
-    size_t p = 0;
-    while (p < max && msg[p] && msg[p] != '\n' && msg[p] != '\r')
-        p++;
-    bool cut = msg[p] && msg[p] != '\n' && msg[p] != '\r';
-    if (cut) {
-        while (p > 0 && ((unsigned char)msg[p] & 0xC0) == 0x80)
-            p--;
-        memcpy(preview, msg, p);
-        memcpy(preview + p, "...", 3);
-        p += 3;
-    } else {
-        memcpy(preview, msg, p);
-    }
-    preview[p] = '\0';
+    gui_search_first_line(c->message, preview, sizeof preview);
     snprintf(app->notice, sizeof app->notice,
              "ricerca: [%zu/%zu] %s %s (F3/Shift+F3)",
              app->search_hit_pos + 1, app->search_hit_count, sh, preview);
@@ -1455,6 +1440,42 @@ static void draw_wrapped_line(SDL_Renderer *ren, TTF_Font *font, float x,
     }
 }
 
+/* Disegna text entro max_w pixel, accorciando con "..." senza spezzare
+ * sequenze UTF-8. Ritorna la larghezza disegnata. */
+static float draw_text_fit(SDL_Renderer *ren, TTF_Font *font, float x, float y,
+                           const char *text, size_t len, float max_w,
+                           SDL_Color fg)
+{
+    if (!text || len == 0 || max_w <= 4.0f)
+        return 0.0f;
+    float tw = measure_text(font, text, len);
+    if (tw <= max_w) {
+        draw_text(ren, font, x, y, text, len, fg);
+        return tw;
+    }
+    const char *dots = "...";
+    float dots_w = measure_text(font, dots, 3);
+    float limit = max_w - dots_w;
+    if (limit <= 0.0f)
+        return 0.0f;
+    size_t off = 0;
+    while (off < len) {
+        size_t step = utf8_char_len(text + off, len - off);
+        if (step == 0)
+            break;
+        if (measure_text(font, text, off + step) > limit)
+            break;
+        off += step;
+    }
+    float w = 0.0f;
+    if (off > 0) {
+        draw_text(ren, font, x, y, text, off, fg);
+        w = measure_text(font, text, off);
+    }
+    draw_text(ren, font, x + w, y, dots, 3, fg);
+    return w + dots_w;
+}
+
 static void draw_field(SDL_Renderer *ren, TTF_Font *font, float x, float *y,
                        float w, float col, float bottom, const char *label,
                        const char *value, size_t value_len, SDL_Color vcolor,
@@ -1532,6 +1553,166 @@ static float panel_label_col(TTF_Font *font, float content_w)
     return col;
 }
 
+#define SEARCH_RESULTS_MAX 8
+#define SEARCH_HEADER_H 22.0f
+#define SEARCH_ROW_H 33.0f
+
+/* Disposizione della lista dei risultati di ricerca in fondo al pannello.
+ * Unica definizione usata da disegno e hit-test: la lista occupa cio' che
+ * avanza sotto i dettagli, fino a SEARCH_RESULTS_MAX righe, e lascia sempre
+ * spazio ai dettagli del risultato corrente. */
+typedef struct {
+    bool active;
+    float x;
+    float y;       /* inizio sezione (intestazione) */
+    float w;
+    int visible;   /* righe mostrate */
+    size_t first;  /* primo indice di search_hits mostrato */
+    float row_y0;
+} SearchListLayout;
+
+static SearchListLayout search_list_layout(const App *app)
+{
+    SearchListLayout sl;
+    memset(&sl, 0, sizeof sl);
+    if (!app->panel_on || !app->search_hits || app->search_hit_count == 0)
+        return sl;
+    float y0 = (float)TOOLBAR_H;
+    float h = (float)(app->win_h - TOOLBAR_H - STATUS_H);
+    if (h < 1.0f)
+        h = 1.0f;
+    float content_top = y0 + 54.0f;
+    float content_bottom = y0 + h - 8.0f;
+    float total = content_bottom - content_top;
+    float avail = total - 54.0f - 8.0f;
+    int rows = (int)((avail - SEARCH_HEADER_H - 4.0f) / SEARCH_ROW_H);
+    if (rows <= 0)
+        return sl;
+    if ((size_t)rows > app->search_hit_count)
+        rows = (int)app->search_hit_count;
+    if (rows > SEARCH_RESULTS_MAX)
+        rows = SEARCH_RESULTS_MAX;
+    if (rows <= 0)
+        return sl;
+    float section_h = SEARCH_HEADER_H + 4.0f + (float)rows * SEARCH_ROW_H;
+    float sy = content_bottom - section_h;
+    if (sy < content_top + 54.0f + 8.0f)
+        return sl;
+    float x = (float)(app->win_w - PANEL_W);
+    sl.active = true;
+    sl.x = x + 18.0f;
+    sl.w = (float)PANEL_W - 36.0f;
+    sl.y = sy;
+    sl.visible = rows;
+    size_t pos = app->search_hit_pos < app->search_hit_count
+                     ? app->search_hit_pos
+                     : 0;
+    GuiSearchWindow win =
+        gui_search_window(pos, app->search_hit_count, (size_t)rows);
+    sl.visible = (int)win.visible;
+    sl.first = win.first;
+    sl.row_y0 = sy + SEARCH_HEADER_H + 4.0f;
+    return sl;
+}
+
+static bool search_list_row_at(const App *app, float mx, float my,
+                               size_t *out_idx)
+{
+    SearchListLayout sl = search_list_layout(app);
+    if (!sl.active || !out_idx)
+        return false;
+    if (mx < sl.x - 6.0f || mx > sl.x + sl.w + 6.0f)
+        return false;
+    int row = gui_search_row_hit(my, sl.row_y0, SEARCH_ROW_H,
+                                 (size_t)sl.visible);
+    if (row < 0)
+        return false;
+    size_t idx = sl.first + (size_t)row;
+    if (idx >= app->search_hit_count)
+        return false;
+    *out_idx = idx;
+    return true;
+}
+
+static void draw_search_list(SDL_Renderer *ren, TTF_Font *font, Model *m,
+                             App *app, SearchListLayout sl, float x, float y0,
+                             float h, float tx)
+{
+    float sep_y = sl.y - 6.0f;
+    SDL_SetRenderDrawColor(ren, 20, 23, 32, 255);
+    SDL_FRect lbg = { x, sep_y, (float)PANEL_W, y0 + h - sep_y };
+    SDL_RenderFillRect(ren, &lbg);
+    SDL_SetRenderDrawColor(ren, 48, 56, 74, 255);
+    SDL_RenderLine(ren, x, sep_y, x + (float)PANEL_W, sep_y);
+
+    size_t pos = app->search_hit_pos < app->search_hit_count
+                     ? app->search_hit_pos
+                     : 0;
+    char hdr[64];
+    snprintf(hdr, sizeof hdr, "RISULTATI  %zu/%zu", pos + 1,
+             app->search_hit_count);
+    TTF_SetFontSize(font, 9.5f);
+    TTF_SetFontStyle(font, TTF_STYLE_BOLD);
+    SDL_Color cap = { 122, 176, 208, 255 };
+    draw_text(ren, font, tx, sl.y + 2.0f, hdr, strlen(hdr), cap);
+    float hdrw = measure_text(font, hdr, strlen(hdr));
+    const char *hint = "F3/Shift+F3";
+    TTF_SetFontSize(font, 8.5f);
+    TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
+    float hw = measure_text(font, hint, strlen(hint));
+    if (tx + hdrw + 14.0f + hw <= sl.x + sl.w) {
+        SDL_Color hintc = { 104, 116, 138, 255 };
+        draw_text(ren, font, sl.x + sl.w - hw, sl.y + 3.0f, hint,
+                  strlen(hint), hintc);
+    }
+
+    for (int r = 0; r < sl.visible; r++) {
+        size_t idx = sl.first + (size_t)r;
+        if (idx >= app->search_hit_count)
+            break;
+        size_t ci = app->search_hits[idx];
+        if (ci >= m->data.commit_count)
+            continue;
+        const GitCommit *c = &m->data.commits[ci];
+        float ry = sl.row_y0 + (float)r * SEARCH_ROW_H;
+        bool cur = idx == pos;
+        if (cur) {
+            SDL_SetRenderDrawColor(ren, 34, 62, 78, 255);
+            fill_round_rect(ren, sl.x - 6.0f, ry, sl.w + 12.0f,
+                            SEARCH_ROW_H - 3.0f, 4.0f);
+            SDL_SetRenderDrawColor(ren, 112, 190, 160, 255);
+            SDL_FRect bar = { sl.x - 6.0f, ry + 4.0f, 2.0f,
+                              SEARCH_ROW_H - 11.0f };
+            SDL_RenderFillRect(ren, &bar);
+        }
+        char sh[16];
+        gitdata_short_hash(c->hash, 7, sh);
+        TTF_SetFontStyle(font, TTF_STYLE_BOLD);
+        TTF_SetFontSize(font, 10.5f);
+        SDL_Color hc = cur ? (SDL_Color){ 162, 224, 250, 255 }
+                           : (SDL_Color){ 132, 166, 198, 255 };
+        draw_text(ren, font, sl.x + 2.0f, ry + 4.0f, sh, strlen(sh), hc);
+        float hwid = measure_text(font, sh, strlen(sh));
+        float mx = sl.x + 2.0f + hwid + 10.0f;
+        float mw = sl.x + sl.w - mx;
+        TTF_SetFontStyle(font, cur ? TTF_STYLE_BOLD : TTF_STYLE_NORMAL);
+        TTF_SetFontSize(font, 11.0f);
+        SDL_Color mc = cur ? (SDL_Color){ 232, 240, 252, 255 }
+                           : (SDL_Color){ 196, 206, 222, 255 };
+        char line[160];
+        gui_search_first_line(c->message, line, sizeof line);
+        draw_text_fit(ren, font, mx, ry + 2.5f, line, strlen(line), mw, mc);
+        TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
+        TTF_SetFontSize(font, 9.5f);
+        SDL_Color ac = cur ? (SDL_Color){ 170, 188, 208, 255 }
+                           : (SDL_Color){ 126, 140, 164, 255 };
+        const char *author = c->author ? c->author : "";
+        draw_text_fit(ren, font, mx, ry + 16.0f, author, strlen(author), mw,
+                      ac);
+    }
+    TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
+}
+
 static void draw_panel(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
 {
     float x = (float)(app->win_w - PANEL_W);
@@ -1596,10 +1777,12 @@ static void draw_panel(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
         clip.h = 0;
     SDL_SetRenderClipRect(ren, &clip);
 
+    SearchListLayout sl = search_list_layout(app);
     float tx = x + 18.0f;
     float content_w = (float)PANEL_W - 36.0f;
     float col = panel_label_col(font, content_w);
-    float bottom = y0 + h - 10.0f;
+    float panel_bottom = y0 + h - 10.0f;
+    float bottom = sl.active ? sl.y - 10.0f : panel_bottom;
     float ty = y0 + 54.0f;
     enum { MODE_NORMAL, MODE_MESSAGE, MODE_MOTIVO } mode = MODE_NORMAL;
     const char *p = text;
@@ -1735,6 +1918,8 @@ static void draw_panel(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
             break;
         p = nl + 1;
     }
+    if (sl.active)
+        draw_search_list(ren, font, m, app, sl, x, y0, h, tx);
     SDL_SetRenderClipRect(ren, NULL);
     TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
     free(text);
@@ -2244,8 +2429,14 @@ static void handle_click(Model *m, App *app, SDL_Window *win, float mx,
         return;
     }
     app_set_search_focus(app, win, false);
-    if (app->panel_on && mx >= (float)(app->win_w - PANEL_W))
-        return; /* il pannello non seleziona */
+    if (app->panel_on && mx >= (float)(app->win_w - PANEL_W)) {
+        size_t idx = 0;
+        if (search_list_row_at(app, mx, my, &idx)) {
+            app->search_hit_pos = idx;
+            app_show_search_hit(m, app);
+        }
+        return; /* il pannello non seleziona il grafo */
+    }
     if (my >= (float)(app->win_h - STATUS_H))
         return; /* la barra di stato non seleziona */
     const View *v = &app->view;

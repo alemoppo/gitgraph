@@ -63,4 +63,23 @@ size_t gui_search_message_collect(const GitData *data, const char *query,
  * circolare. Con count 0 ritorna 0. */
 size_t gui_search_step_index(size_t current, size_t count, int dir);
 
+/* Estrae la prima riga di message in out (NUL finale), saltando eventuali
+ * CR/LF iniziali. Se non entra in out_size byte la accorcia con "..." senza
+ * spezzare sequenze UTF-8. Ritorna la lunghezza scritta (senza NUL); con
+ * message NULL/vuoto o out_size 0 lascia la stringa vuota e ritorna 0. */
+size_t gui_search_first_line(const char *message, char *out, size_t out_size);
+
+typedef struct {
+    size_t first;   /* primo risultato mostrato */
+    size_t visible; /* righe mostrate */
+} GuiSearchWindow;
+
+/* Finestra di al massimo max_rows risultati che contiene pos (lista limitata
+ * in altezza). Con count 0 ritorna first=0, visible=0. */
+GuiSearchWindow gui_search_window(size_t pos, size_t count, size_t max_rows);
+
+/* Riga (0-based) sotto la coordinata my in una lista che inizia a row_y0 con
+ * righe row_h e visible righe; -1 se fuori dalla lista o se visible e' 0. */
+int gui_search_row_hit(float my, float row_y0, float row_h, size_t visible);
+
 #endif /* GG_GUI_SEARCH_H */

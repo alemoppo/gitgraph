@@ -259,6 +259,81 @@ int main(void)
     CHECK(gui_search_step_index(9, 3, 1) == 1,
           "navigazione: indice fuori intervallo errato");
 
+    /* prima riga dei messaggi per la lista dei risultati */
+    char line[16];
+    size_t fl = gui_search_first_line("prima riga\nseconda", line, sizeof line);
+    CHECK(fl == 10 && strcmp(line, "prima riga") == 0,
+          "prima riga: multilinea errata ('%s')", line);
+    fl = gui_search_first_line("\r\nseconda\nterza", line, sizeof line);
+    CHECK(fl == 7 && strcmp(line, "seconda") == 0,
+          "prima riga: CR/LF iniziali non saltati ('%s')", line);
+    fl = gui_search_first_line("abcdefghij", line, 7);
+    CHECK(fl == 6 && strcmp(line, "abc...") == 0,
+          "prima riga: troncamento errato ('%s')", line);
+    fl = gui_search_first_line("abcdefghij", line, 4);
+    CHECK(fl == 3 && strcmp(line, "...") == 0,
+          "prima riga: troncamento minimo errato ('%s')", line);
+    fl = gui_search_first_line("ab\xC3\xA0" "cdef", line, 7);
+    CHECK(fl == 5 && strcmp(line, "ab...") == 0,
+          "prima riga: taglio UTF-8 non sicuro ('%s')", line);
+    fl = gui_search_first_line(NULL, line, sizeof line);
+    CHECK(fl == 0 && line[0] == '\0',
+          "prima riga: messaggio NULL non gestito");
+    fl = gui_search_first_line("", line, sizeof line);
+    CHECK(fl == 0 && line[0] == '\0',
+          "prima riga: messaggio vuoto non gestito");
+    fl = gui_search_first_line("\n\r\n", line, sizeof line);
+    CHECK(fl == 0 && line[0] == '\0',
+          "prima riga: messaggio di soli a capo non gestito");
+    fl = gui_search_first_line("abc", line, 0);
+    CHECK(fl == 0, "prima riga: dimensione zero non gestita");
+
+    /* finestra visibile e hit-test delle righe della lista risultati */
+    GuiSearchWindow w = gui_search_window(0, 31, 8);
+    CHECK(w.first == 0 && w.visible == 8,
+          "lista: finestra iniziale errata (%zu,%zu)", w.first, w.visible);
+    w = gui_search_window(7, 31, 8);
+    CHECK(w.first == 0 && w.visible == 8,
+          "lista: ultima riga della prima finestra errata");
+    w = gui_search_window(8, 31, 8);
+    CHECK(w.first == 1 && w.visible == 8,
+          "lista: scorrimento al risultato 9 errato (%zu)", w.first);
+    w = gui_search_window(30, 31, 8);
+    CHECK(w.first == 23 && w.visible == 8,
+          "lista: finestra finale errata (%zu)", w.first);
+    w = gui_search_window(2, 3, 8);
+    CHECK(w.first == 0 && w.visible == 3,
+          "lista: meno risultati del massimo errata");
+    w = gui_search_window(99, 5, 8);
+    CHECK(w.first == 0 && w.visible == 5,
+          "lista: posizione fuori intervallo non gestita");
+    w = gui_search_window((size_t)-1, 5, 8);
+    CHECK(w.first == 0 && w.visible == 5,
+          "lista: posizione SIZE_MAX non gestita");
+    w = gui_search_window(30, 3, 8);
+    CHECK(w.first == 0 && w.visible == 3,
+          "lista: posizione stale dopo riduzione risultati non gestita");
+    w = gui_search_window(0, 0, 8);
+    CHECK(w.first == 0 && w.visible == 0,
+          "lista: zero risultati non gestito");
+    w = gui_search_window(0, 5, 0);
+    CHECK(w.first == 0 && w.visible == 0,
+          "lista: zero righe non gestito");
+    CHECK(gui_search_row_hit(100.0f, 100.0f, 33.0f, 8) == 0,
+          "lista hit: prima riga errata");
+    CHECK(gui_search_row_hit(132.9f, 100.0f, 33.0f, 8) == 0,
+          "lista hit: confine superiore riga 0 errato");
+    CHECK(gui_search_row_hit(133.0f, 100.0f, 33.0f, 8) == 1,
+          "lista hit: riga 1 errata");
+    CHECK(gui_search_row_hit(99.9f, 100.0f, 33.0f, 8) == -1,
+          "lista hit: sopra la lista accettato");
+    CHECK(gui_search_row_hit(100.0f + 8.0f * 33.0f, 100.0f, 33.0f, 8) == -1,
+          "lista hit: sotto la lista accettato");
+    CHECK(gui_search_row_hit(100.0f, 100.0f, 0.0f, 8) == -1,
+          "lista hit: riga di altezza zero accettata");
+    CHECK(gui_search_row_hit(100.0f, 100.0f, 33.0f, 0) == -1,
+          "lista hit: lista vuota accettata");
+
     strmap_free(map);
     if (g_fail > 0) {
         fprintf(stderr, "gui_search: %d controlli falliti\n", g_fail);

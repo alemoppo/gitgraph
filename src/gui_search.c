@@ -169,3 +169,73 @@ size_t gui_search_step_index(size_t current, size_t count, int dir)
         return (current + 1) % count;
     return (current + count - 1) % count;
 }
+
+size_t gui_search_first_line(const char *message, char *out, size_t out_size)
+{
+    if (!out || out_size == 0)
+        return 0;
+    out[0] = '\0';
+    if (!message)
+        return 0;
+    const char *p = message;
+    while (*p == '\n' || *p == '\r')
+        p++;
+    size_t line_len = 0;
+    while (p[line_len] && p[line_len] != '\n' && p[line_len] != '\r')
+        line_len++;
+    size_t max = out_size - 1;
+    if (line_len <= max) {
+        memcpy(out, p, line_len);
+        out[line_len] = '\0';
+        return line_len;
+    }
+    size_t keep = max;
+    size_t ell = 0;
+    if (max >= 3) {
+        keep = max - 3;
+        ell = 3;
+    }
+    if (keep < line_len) {
+        while (keep > 0 && ((unsigned char)p[keep] & 0xC0) == 0x80)
+            keep--;
+    }
+    memcpy(out, p, keep);
+    if (ell) {
+        memcpy(out + keep, "...", ell);
+        keep += ell;
+    }
+    out[keep] = '\0';
+    return keep;
+}
+
+GuiSearchWindow gui_search_window(size_t pos, size_t count, size_t max_rows)
+{
+    GuiSearchWindow w;
+    w.first = 0;
+    w.visible = 0;
+    if (count == 0 || max_rows == 0)
+        return w;
+    if (max_rows > count)
+        max_rows = count;
+    if (pos >= count)
+        pos = count - 1;
+    size_t first = 0;
+    if (pos >= max_rows)
+        first = pos - max_rows + 1;
+    if (first + max_rows > count)
+        first = count - max_rows;
+    w.first = first;
+    w.visible = max_rows;
+    return w;
+}
+
+int gui_search_row_hit(float my, float row_y0, float row_h, size_t visible)
+{
+    if (visible == 0 || row_h <= 0.0f || my < row_y0)
+        return -1;
+    float rel = my - row_y0;
+    size_t row = (size_t)(rel / row_h);
+    if (row >= visible)
+        return -1;
+    return (int)row;
+}

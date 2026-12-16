@@ -28,8 +28,9 @@ Il programma non scrive mai sul repository: legge la storia tramite processi
   `gitgraph_dump --summary` e `--suggest-parents`; opzioni GUI `--select` e
   `--filter` per gli screenshot headless.
 - **Fase 7 (completata)**: toolbar in alto con ricerca (branch, tag, hash o
-  prefisso, testo in messaggio/autore con navigazione F3/Shift+F3), zoom,
-  ricarica, pannello e filtro locale; opzione `--search` per i test headless.
+  prefisso, testo in messaggio/autore con navigazione F3/Shift+F3 e lista
+  compatta dei risultati cliccabile nel pannello), zoom, ricarica, pannello e
+  filtro locale; opzione `--search` per i test headless.
 
 ## Struttura
 
