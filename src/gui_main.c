@@ -135,6 +135,9 @@ static bool model_load(Model *m, const char *repo, char *err, size_t err_size);
 static void model_free(Model *m);
 static void app_clear_selection(App *app);
 static void app_resize(Model *m, App *app);
+static void app_focus_commit(Model *m, App *app, size_t commit);
+static void app_select_commit(Model *m, App *app, size_t commit);
+static void app_select_branch(Model *m, App *app, size_t branch);
 
 static const char *const g_font_candidates[] = {
     "C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf",
@@ -171,26 +174,42 @@ static float py(const View *v, double y)
     return (float)((y - v->off_y) * ROW_H * v->zoom + MARGIN_Y);
 }
 
-static void view_clamp(View *v, size_t lanes, size_t rows)
+#define LABEL_MIN_ZOOM 0.5f
+
+/* Ampiezza in unita' di scena dell'area utile della vista (fra i margini).
+ * Unica definizione usata da clamp, focus, culling e hit-test. */
+static double view_span_x(const View *v)
+{
+    double s = (v->width - 2 * MARGIN_X) / (LANE_W * v->zoom);
+    return s > 0.0 ? s : 0.0;
+}
+
+static double view_span_y(const View *v)
+{
+    double s = (v->height - 2 * MARGIN_Y) / (ROW_H * v->zoom);
+    return s > 0.0 ? s : 0.0;
+}
+
+static void view_clamp(View *v, double extent_x, double extent_y)
 {
     if (v->zoom < ZOOM_MIN)
         v->zoom = ZOOM_MIN;
     if (v->zoom > ZOOM_MAX)
         v->zoom = ZOOM_MAX;
-    double vis_x = (v->width + 2 * MARGIN_X) / (LANE_W * v->zoom);
-    double vis_y = (v->height + 2 * MARGIN_Y) / (ROW_H * v->zoom);
-    double max_x = (double)lanes + 1 - vis_x;
-    double max_y = (double)rows + 1 - vis_y;
+    double vis_x = view_span_x(v);
+    double vis_y = view_span_y(v);
+    double max_x = extent_x - vis_x;
+    double max_y = extent_y - vis_y;
     if (max_x < 0)
         max_x = 0;
     if (max_y < 0)
         max_y = 0;
-    if (v->off_x < -1)
-        v->off_x = -1;
+    if (v->off_x < 0)
+        v->off_x = 0;
     if (v->off_x > max_x)
         v->off_x = max_x;
-    if (v->off_y < -1)
-        v->off_y = -1;
+    if (v->off_y < 0)
+        v->off_y = 0;
     if (v->off_y > max_y)
         v->off_y = max_y;
 }
@@ -208,8 +227,48 @@ static void fill_circle(SDL_Renderer *ren, float cx, float cy, float r)
     }
 }
 
+/* Rettangolo con angoli arrotondati, riempito per righe orizzontali (il
+ * renderer software non ha primitive arrotondate). */
+static void fill_round_rect(SDL_Renderer *ren, float x, float y, float w,
+                            float h, float rad)
+{
+    if (w <= 0.0f || h <= 0.0f)
+        return;
+    if (rad < 0.0f)
+        rad = 0.0f;
+    if (rad > w / 2.0f)
+        rad = w / 2.0f;
+    if (rad > h / 2.0f)
+        rad = h / 2.0f;
+    if (rad < 0.5f) {
+        SDL_FRect r = { x, y, w, h };
+        SDL_RenderFillRect(ren, &r);
+        return;
+    }
+    int rows = (int)ceilf(h);
+    for (int iy = 0; iy < rows; iy++) {
+        float py0 = (float)iy + 0.5f;
+        float inset = 0.0f;
+        if (py0 < rad) {
+            float d = rad - py0;
+            inset = rad - sqrtf(rad * rad - d * d);
+        } else if (py0 > h - rad) {
+            float d = py0 - (h - rad);
+            inset = rad - sqrtf(rad * rad - d * d);
+        }
+        if (inset < 0.0f)
+            inset = 0.0f;
+        float span = w - 2.0f * inset;
+        if (span <= 0.0f)
+            continue;
+        SDL_FRect row = { x + inset, y + (float)iy, span, 1.0f };
+        SDL_RenderFillRect(ren, &row);
+    }
+}
+
 /* Segmento con spessore: qualche linea parallela (il renderer software non ha
- * uno spessore di linea). */
+ * uno spessore di linea). Lo spessore e' arrotondato a un numero di linee e
+ * centrato rispetto all'asse, cosi' anche gli spessori pari restano sottili. */
 static void thick_segment(SDL_Renderer *ren, float x0, float y0, float x1,
                           float y1, float w)
 {
@@ -218,9 +277,14 @@ static void thick_segment(SDL_Renderer *ren, float x0, float y0, float x1,
     if (len < 0.001f)
         return;
     float nx = -dy / len, ny = dx / len;
-    int half = (int)(w / 2.0f);
-    for (int k = -half; k <= half; k++)
-        SDL_RenderLine(ren, x0 + nx * k, y0 + ny * k, x1 + nx * k, y1 + ny * k);
+    int n = (int)(w + 0.5f);
+    if (n < 1)
+        n = 1;
+    for (int k = 0; k < n; k++) {
+        float off = (float)k - (float)(n - 1) / 2.0f;
+        SDL_RenderLine(ren, x0 + nx * off, y0 + ny * off, x1 + nx * off,
+                       y1 + ny * off);
+    }
 }
 
 static void dashed_segment(SDL_Renderer *ren, float x0, float y0, float x1,
@@ -272,34 +336,127 @@ static void draw_text(SDL_Renderer *ren, TTF_Font *font, float x, float y,
     SDL_DestroySurface(s);
 }
 
-static void draw_label(SDL_Renderer *ren, TTF_Font *font, float x, float y,
-                       float pad, SDL_Color fg, Uint8 bg_r, Uint8 bg_g,
-                       Uint8 bg_b, Uint8 alpha, const char *text)
+/* Stile semantico di un'etichetta: colore legato al significato del riferimento
+ * (branch locale, remoto, misto, HEAD, tag), non alla corsia. */
+typedef struct {
+    Uint8 fr, fg, fb; /* riempimento */
+    Uint8 br, bg, bb; /* bordo */
+    Uint8 tr, tg, tb; /* testo */
+    float border_w;
+    bool bold;
+} LabelStyle;
+
+static void anchor_style(const RenderAnchor *a, LabelStyle *st)
 {
+    memset(st, 0, sizeof *st);
+    if (a->kind == RENDER_LABEL_TAG) {
+        /* tag: giallo/ocra, come la nota di TortoiseSVN */
+        st->fr = 54; st->fg = 47; st->fb = 18;
+        st->br = 224; st->bg = 192; st->bb = 72;
+        st->tr = 252; st->tg = 238; st->tb = 170;
+        st->border_w = 1.4f;
+    } else if (a->is_head) {
+        /* HEAD: rosso corallo, bordo piu' spesso e testo in grassetto */
+        st->fr = 84; st->fg = 34; st->fb = 42;
+        st->br = 245; st->bg = 124; st->bb = 132;
+        st->tr = 255; st->tg = 236; st->tb = 238;
+        st->border_w = 2.1f;
+        st->bold = true;
+    } else if (a->has_local && a->has_remote) {
+        /* locale+remoto uniti: verde-acqua, con il nome remoto nel testo */
+        st->fr = 24; st->fg = 58; st->fb = 62;
+        st->br = 112; st->bg = 192; st->bb = 204;
+        st->tr = 228; st->tg = 246; st->tb = 250;
+        st->border_w = 1.4f;
+    } else if (a->has_remote) {
+        /* branch remoto: blu-violetto attenuato */
+        st->fr = 34; st->fg = 40; st->fb = 76;
+        st->br = 126; st->bg = 150; st->bb = 228;
+        st->tr = 218; st->tg = 228; st->tb = 255;
+        st->border_w = 1.2f;
+    } else {
+        /* branch locale: verde, come i rami di TortoiseSVN */
+        st->fr = 24; st->fg = 60; st->fb = 46;
+        st->br = 86; st->bg = 200; st->bb = 140;
+        st->tr = 226; st->tg = 248; st->tb = 234;
+        st->border_w = 1.4f;
+    }
+}
+
+/* Disegna un'etichetta come nodo grafico rettangolare con bordo arrotondato.
+ * Il rettangolo viene dalla stessa geometria usata da render_label_at(), cosi'
+ * disegno e hit-test coincidono. Il testo, reso alla dimensione dello zoom,
+ * viene adattato allo spazio riservato dalla misura del font. */
+static void draw_anchor(SDL_Renderer *ren, TTF_Font *font, const View *v,
+                        const RenderAnchor *a, float label_pt, Uint8 alpha)
+{
+    double rx0, ry0, rx1, ry1;
+    render_label_rect(a, &rx0, &ry0, &rx1, &ry1);
+    float lx = px(v, rx0);
+    float ly = py(v, ry0);
+    float lw = (float)((rx1 - rx0) * LANE_W * v->zoom);
+    float lh = (float)((ry1 - ry0) * ROW_H * v->zoom);
+    if (lw < 1.0f || lh < 1.0f)
+        return;
+
+    LabelStyle st;
+    anchor_style(a, &st);
+    float rad = fminf(lh * 0.30f, 7.0f * (float)v->zoom);
+    if (rad > lw / 2.0f)
+        rad = lw / 2.0f;
+    if (rad > lh / 2.0f)
+        rad = lh / 2.0f;
+    float bw = st.border_w * (float)v->zoom;
+    if (bw < 1.0f)
+        bw = 1.0f;
+
+    SDL_SetRenderDrawColor(ren, st.br, st.bg, st.bb, alpha);
+    fill_round_rect(ren, lx, ly, lw, lh, rad);
+    float ir = rad - bw;
+    if (ir < 0.0f)
+        ir = 0.0f;
+    if (lw > 2.0f * bw && lh > 2.0f * bw) {
+        SDL_SetRenderDrawColor(ren, st.fr, st.fg, st.fb,
+                               (Uint8)((unsigned)alpha * 236 / 255));
+        fill_round_rect(ren, lx + bw, ly + bw, lw - 2.0f * bw,
+                        lh - 2.0f * bw, ir);
+    }
+
     if (!font)
         return;
-    fg.a = alpha;
-    SDL_Surface *s = TTF_RenderText_Blended(font, text, 0, fg);
+    TTF_SetFontStyle(font, st.bold ? TTF_STYLE_BOLD : TTF_STYLE_NORMAL);
+    TTF_SetFontSize(font, label_pt);
+    SDL_Color fg = { st.tr, st.tg, st.tb, alpha };
+    SDL_Surface *s = TTF_RenderText_Blended(font, a->text, 0, fg);
     if (!s)
         return;
     SDL_Texture *t = SDL_CreateTextureFromSurface(ren, s);
     if (t) {
-        SDL_FRect bg = { x, y, (float)s->w + 2 * pad, (float)s->h + 2 * pad };
-        SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-        SDL_SetRenderDrawColor(ren, bg_r, bg_g, bg_b,
-                               (Uint8)((unsigned)alpha * 215 / 255));
-        SDL_RenderFillRect(ren, &bg);
-        SDL_FRect dst = { x + pad, y + pad, (float)s->w, (float)s->h };
-        SDL_RenderTexture(ren, t, NULL, &dst);
+        float pad = LABEL_PAD * (float)v->zoom;
+        float avail_w = lw - 2.0f * pad;
+        float avail_h = lh - 2.0f * pad;
+        if (avail_w > 0.0f && avail_h > 0.0f && s->w > 0 && s->h > 0) {
+            /* adatta la texture allo spazio riservato mantenendone le
+             * proporzioni (nessuna deformazione da arrotondamenti del font) */
+            float scale = fminf(avail_w / (float)s->w,
+                                avail_h / (float)s->h);
+            float dw = (float)s->w * scale;
+            float dh = (float)s->h * scale;
+            SDL_FRect dst = { lx + pad + (avail_w - dw) / 2.0f,
+                              ly + pad + (avail_h - dh) / 2.0f, dw, dh };
+            SDL_RenderTexture(ren, t, NULL, &dst);
+        }
         SDL_DestroyTexture(t);
     }
     SDL_DestroySurface(s);
 }
 
 /* Sostituisce la larghezza nominale delle etichette con quella misurata dal
- * font. La misura e' a zoom 1 e in unita' di scena non dipende dallo zoom; il
- * padding viene anch'esso scalato dal disegnatore, quindi il rettangolo del
- * hit-test resta coerente. Il hit-test stesso resta in render.c, senza SDL. */
+ * font (anche in grassetto per HEAD) e ricalcola gli slot, cosi' lo spazio
+ * riservato e l'assenza di sovrapposizioni si basano sul testo reale. La
+ * misura e' a zoom 1 e in unita' di scena non dipende dallo zoom; il padding
+ * viene anch'esso scalato dal disegnatore, quindi il rettangolo del hit-test
+ * resta coerente. Il hit-test stesso resta in render.c, senza SDL. */
 static void update_label_widths(Render *sc, TTF_Font *font)
 {
     if (!font)
@@ -307,6 +464,8 @@ static void update_label_widths(Render *sc, TTF_Font *font)
     TTF_SetFontSize(font, LABEL_PT);
     for (size_t i = 0; i < sc->anchor_count; i++) {
         RenderAnchor *a = &sc->anchors[i];
+        bool bold = a->kind == RENDER_LABEL_BRANCH && a->is_head;
+        TTF_SetFontStyle(font, bold ? TTF_STYLE_BOLD : TTF_STYLE_NORMAL);
         int tw = 0, th = 0;
         if (TTF_GetStringSize(font, a->text, strlen(a->text), &tw, &th) &&
             tw > 0) {
@@ -314,6 +473,8 @@ static void update_label_widths(Render *sc, TTF_Font *font)
             a->h = ((double)th + 2.0 * LABEL_PAD) / (double)ROW_H;
         }
     }
+    TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
+    render_relayout_labels(sc);
 }
 
 /* ---------------------------------------------------------------------------
@@ -658,8 +819,42 @@ static void app_resize(Model *m, App *app)
     app->view.width = app->win_w - (app->panel_on ? PANEL_W : 0);
     if (app->view.width < 100)
         app->view.width = 100;
-    app->view.height = app->win_h;
-    view_clamp(&app->view, m->sc.lane_count, m->sc.rows);
+    app->view.height = app->win_h - STATUS_H;
+    if (app->view.height < 1)
+        app->view.height = 1;
+    view_clamp(&app->view, m->sc.extent_x, m->sc.extent_y);
+}
+
+/* Porta un commit selezionato nell'area visibile, senza spostare la vista se
+ * il nodo e' gia' visibile. La scena filtrata usa le coordinate compatte
+ * correnti, quindi questo funziona anche dopo un filtro. */
+static void app_focus_commit(Model *m, App *app, size_t commit)
+{
+    if (commit >= m->data.commit_count)
+        return;
+    const RenderDot *dot = NULL;
+    for (size_t i = 0; i < m->sc.dot_count; i++) {
+        if (m->sc.dots[i].commit == commit) {
+            dot = &m->sc.dots[i];
+            break;
+        }
+    }
+    if (!dot)
+        return;
+
+    double left = app->view.off_x;
+    double top = app->view.off_y;
+    double right = left + view_span_x(&app->view);
+    double bottom = top + view_span_y(&app->view);
+    if ((double)dot->p.x < left)
+        app->view.off_x = dot->p.x;
+    else if ((double)dot->p.x > right)
+        app->view.off_x = dot->p.x - (right - left);
+    if ((double)dot->p.y < top)
+        app->view.off_y = dot->p.y;
+    else if ((double)dot->p.y > bottom)
+        app->view.off_y = dot->p.y - (bottom - top);
+    view_clamp(&app->view, m->sc.extent_x, m->sc.extent_y);
 }
 
 /* Ricostruisce la scena col filtro corrente. I filtri sono maschere di commit
@@ -718,33 +913,58 @@ static void app_reset(Model *m, App *app)
  * dei commit cambiano). */
 static bool app_reload(Model *m, App *app)
 {
-    char keep[256] = "";
+    char *keep = NULL;
     FilterKind kind = app->filter;
     if (kind == FILTER_ANCESTORS && app->filter_branch < m->hist.branch_count)
-        snprintf(keep, sizeof keep, "%.255s",
-                 m->hist.branches[app->filter_branch].name);
-    app_clear_selection(app);
-    model_free(m);
+        keep = xstrdup(m->hist.branches[app->filter_branch].name);
+    bool old_sel = app->sel_active;
+    bool old_sel_branch = app->sel_is_branch;
+    char *old_branch = NULL;
+    char *old_hash = NULL;
+    if (old_sel && old_sel_branch && app->sel_branch < m->hist.branch_count)
+        old_branch = xstrdup(m->hist.branches[app->sel_branch].name);
+    if (old_sel && !old_sel_branch && app->sel_commit < m->data.commit_count)
+        old_hash = xstrdup(m->data.commits[app->sel_commit].hash);
+    Model next;
     char err[1024];
-    if (!model_load(m, app->repo, err, sizeof err)) {
+    if (!model_load(&next, app->repo, err, sizeof err)) {
+        snprintf(app->notice, sizeof app->notice, "%.255s", err);
         fprintf(stderr, "errore: %s\n", err);
-        app->filter = FILTER_NONE;
-        app->filter_branch = NO_IDX;
+        free(keep);
+        free(old_branch);
+        free(old_hash);
         return false;
     }
+    model_free(m);
+    *m = next;
+    app_clear_selection(app);
     app->filter = FILTER_NONE;
     app->filter_branch = NO_IDX;
     if (kind == FILTER_LOCAL) {
         app->filter = FILTER_LOCAL;
     } else if (kind == FILTER_ANCESTORS) {
-        size_t bi = history_find_branch(&m->hist, keep);
+        size_t bi = keep ? history_find_branch(&m->hist, keep) : NO_IDX;
         if (bi != NO_IDX && m->hist.branches[bi].tip_pos != NO_IDX) {
             app->filter = FILTER_ANCESTORS;
             app->filter_branch = bi;
         }
     }
     scene_rebuild(m, app);
-    app->notice[0] = '\0'; /* un errore di drop precedente non e' piu' attuale */
+    if (old_sel) {
+        if (old_sel_branch && old_branch) {
+            size_t bi = history_find_branch(&m->hist, old_branch);
+            if (bi != NO_IDX)
+                app_select_branch(m, app, bi);
+        } else if (old_hash) {
+            size_t ci = gitdata_find_commit(&m->data, old_hash);
+            if (ci != NO_IDX && render_has_commit(&m->sc, ci))
+                app_select_commit(m, app, ci);
+        }
+    }
+    free(keep);
+    free(old_branch);
+    free(old_hash);
+    app->notice[0] = '\0';
     return true;
 }
 
@@ -758,6 +978,7 @@ static void app_select_commit(Model *m, App *app, size_t commit)
     app->sel_branch = NO_IDX;
     app->panel_on = true;
     app_resize(m, app);
+    app_focus_commit(m, app, commit);
 }
 
 static void app_select_branch(Model *m, App *app, size_t branch)
@@ -773,6 +994,7 @@ static void app_select_branch(Model *m, App *app, size_t branch)
     app->sel_branch = branch;
     app->panel_on = true;
     app_resize(m, app);
+    app_focus_commit(m, app, tip);
 }
 
 /* Applica --filter e --select al modello appena caricato. La selezione e' un
@@ -835,15 +1057,204 @@ static bool app_prepare(Model *m, App *app, const Options *opt,
     return true;
 }
 
+static size_t utf8_char_len(const char *s, size_t remaining)
+{
+    if (remaining == 0)
+        return 0;
+    unsigned char c = (unsigned char)s[0];
+    size_t n = 1;
+    if ((c & 0xE0) == 0xC0)
+        n = 2;
+    else if ((c & 0xF0) == 0xE0)
+        n = 3;
+    else if ((c & 0xF8) == 0xF0)
+        n = 4;
+    if (n > remaining)
+        n = remaining;
+    return n;
+}
+
+static float measure_text(TTF_Font *font, const char *s, size_t len)
+{
+    int tw = 0, th = 0;
+    if (!TTF_GetStringSize(font, s, len, &tw, &th))
+        return 0.0f;
+    return (float)tw;
+}
+
+/* Testo mandato a capo in base alla larghezza reale in pixel, senza spezzare le
+ * sequenze UTF-8; si ferma prima di superare `bottom`. Aggiorna *y. */
+static void draw_wrapped_line(SDL_Renderer *ren, TTF_Font *font, float x,
+                              float *y, float max_w, const char *s, size_t len,
+                              SDL_Color fg, float line_h, float bottom)
+{
+    if (max_w < 8.0f)
+        max_w = 8.0f;
+    const char *p = s;
+    size_t remaining = len;
+    while (remaining > 0 && *y + line_h <= bottom) {
+        while (remaining > 0 && (*p == ' ' || *p == '\t')) {
+            p++;
+            remaining--;
+        }
+        if (remaining == 0)
+            break;
+        size_t off = 0, last_space = 0;
+        bool have_space = false;
+        while (off < remaining) {
+            size_t step = utf8_char_len(p + off, remaining - off);
+            if (step == 0)
+                break;
+            float cand = measure_text(font, p, off + step);
+            if (cand > max_w && off > 0)
+                break;
+            if (cand > max_w && off == 0) {
+                off = step;
+                break;
+            }
+            if (p[off] == ' ' || p[off] == '\t') {
+                last_space = off;
+                have_space = true;
+            }
+            off += step;
+        }
+        if (off < remaining && have_space && last_space > 0)
+            off = last_space;
+        if (off == 0)
+            off = utf8_char_len(p, remaining);
+        size_t draw_len = off;
+        while (draw_len > 0 &&
+               (p[draw_len - 1] == ' ' || p[draw_len - 1] == '\t'))
+            draw_len--;
+        if (draw_len > 0) {
+            draw_text(ren, font, x, *y, p, draw_len, fg);
+            *y += line_h;
+        }
+        p += off;
+        remaining -= off;
+        while (remaining > 0 && (*p == ' ' || *p == '\t')) {
+            p++;
+            remaining--;
+        }
+    }
+}
+
+static void draw_field(SDL_Renderer *ren, TTF_Font *font, float x, float *y,
+                       float w, float col, float bottom, const char *label,
+                       const char *value, size_t value_len, SDL_Color vcolor,
+                       bool bold)
+{
+    TTF_SetFontSize(font, 9.5f);
+    TTF_SetFontStyle(font, TTF_STYLE_BOLD);
+    SDL_Color cap = { 118, 132, 158, 255 };
+    draw_text(ren, font, x, *y + 1.0f, label, strlen(label), cap);
+    TTF_SetFontSize(font, 12.0f);
+    TTF_SetFontStyle(font, bold ? TTF_STYLE_BOLD : TTF_STYLE_NORMAL);
+    float vy = *y;
+    float maxw = w - col;
+    if (maxw < 20.0f)
+        maxw = 20.0f;
+    draw_wrapped_line(ren, font, x + col, &vy, maxw, value, value_len,
+                      vcolor, 16.5f, bottom);
+    if (vy <= *y)
+        vy = *y + 16.5f;
+    *y = vy;
+}
+
+static void draw_section_header(SDL_Renderer *ren, TTF_Font *font, float x,
+                                float *y, float w, const char *label)
+{
+    TTF_SetFontSize(font, 9.5f);
+    TTF_SetFontStyle(font, TTF_STYLE_BOLD);
+    SDL_Color cap = { 122, 176, 208, 255 };
+    draw_text(ren, font, x, *y, label, strlen(label), cap);
+    float tw = measure_text(font, label, strlen(label));
+    float line_x = x + tw + 8.0f;
+    float line_y = *y + 7.0f;
+    if (line_x < x + w) {
+        SDL_SetRenderDrawColor(ren, 48, 56, 74, 255);
+        SDL_RenderLine(ren, line_x, line_y, x + w, line_y);
+    }
+    *y += 16.0f;
+}
+
+static bool line_prefix(const char *line, size_t len, const char *prefix,
+                        const char **rest, size_t *rest_len)
+{
+    size_t n = strlen(prefix);
+    if (len < n || strncmp(line, prefix, n) != 0)
+        return false;
+    if (rest)
+        *rest = line + n;
+    if (rest_len)
+        *rest_len = len - n;
+    return true;
+}
+
+/* Larghezza della colonna delle caption nel pannello, misurata col font
+ * corrente e limitata a meta' dello spazio utile. */
+static float panel_label_col(TTF_Font *font, float content_w)
+{
+    static const char *const labels[] = {
+        "AUTORE", "DATA", "GENITORI", "RIFERIMENTI", "RAMO", "STATO",
+        "MOTIVO", "PADRE SUGGERITO"
+    };
+    TTF_SetFontSize(font, 9.5f);
+    TTF_SetFontStyle(font, TTF_STYLE_BOLD);
+    float maxw = 0.0f;
+    for (size_t i = 0; i < sizeof labels / sizeof labels[0]; i++) {
+        float w = measure_text(font, labels[i], strlen(labels[i]));
+        if (w > maxw)
+            maxw = w;
+    }
+    TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
+    float col = maxw + 14.0f;
+    if (col > content_w * 0.45f)
+        col = content_w * 0.45f;
+    if (col < 72.0f)
+        col = 72.0f;
+    return col;
+}
+
 static void draw_panel(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
 {
     float x = (float)(app->win_w - PANEL_W);
     float h = (float)(app->win_h - STATUS_H);
-    SDL_SetRenderDrawColor(ren, 24, 26, 34, 255);
+    if (h < 1.0f)
+        h = 1.0f;
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+
+    /* ombra laterale sul grafo: separa visivamente il pannello */
+    for (int k = 1; k <= 10; k++) {
+        Uint8 a = (Uint8)(72 / k);
+        SDL_SetRenderDrawColor(ren, 5, 7, 11, a);
+        SDL_FRect sh = { x - (float)k, 0.0f, 1.0f, h };
+        SDL_RenderFillRect(ren, &sh);
+    }
+    SDL_SetRenderDrawColor(ren, 23, 26, 35, 255);
     SDL_FRect bg = { x, 0, (float)PANEL_W, h };
     SDL_RenderFillRect(ren, &bg);
-    SDL_SetRenderDrawColor(ren, 70, 76, 92, 255);
+    SDL_SetRenderDrawColor(ren, 29, 33, 45, 255);
+    SDL_FRect band = { x, 0, (float)PANEL_W, 42.0f };
+    if (band.h > h)
+        band.h = h;
+    SDL_RenderFillRect(ren, &band);
+    SDL_SetRenderDrawColor(ren, 56, 64, 84, 255);
+    SDL_RenderLine(ren, x, 41.5f, x + (float)PANEL_W, 41.5f);
+    SDL_SetRenderDrawColor(ren, 78, 90, 116, 255);
     SDL_RenderLine(ren, x, 0, x, h);
+    SDL_SetRenderDrawColor(ren, 42, 48, 64, 255);
+    SDL_RenderLine(ren, x - 1.0f, 0, x - 1.0f, h);
+    if (font) {
+        TTF_SetFontStyle(font, TTF_STYLE_BOLD);
+        TTF_SetFontSize(font, 12.0f);
+        SDL_Color title = { 224, 231, 244, 255 };
+        draw_text(ren, font, x + 18.0f, 12.0f, "DETTAGLI", 8, title);
+        SDL_SetRenderDrawColor(ren, 112, 190, 160, 255);
+        SDL_FRect acc = { x + 18.0f, 31.0f, 34.0f, 2.0f };
+        SDL_RenderFillRect(ren, &acc);
+        TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
+    }
     if (!font)
         return;
 
@@ -862,24 +1273,152 @@ static void draw_panel(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
                        "Tab: mostra/nascondi il pannello\n"
                        "Esc: deseleziona, poi esce\n");
 
-    TTF_SetFontSize(font, PANEL_PT);
-    float lh = (float)TTF_GetFontHeight(font) + 2.0f;
-    float tx = x + 14.0f;
-    float ty = 12.0f;
-    SDL_Color title = { 235, 238, 246, 255 };
-    SDL_Color body = { 205, 212, 224, 255 };
-    draw_text(ren, font, tx, ty, "DETTAGLI", 8, title);
-    ty += lh * 1.7f;
+    SDL_Rect clip = { (int)x + 1, 42, PANEL_W - 2, (int)h - 42 };
+    if (clip.h < 0)
+        clip.h = 0;
+    SDL_SetRenderClipRect(ren, &clip);
+
+    float tx = x + 18.0f;
+    float content_w = (float)PANEL_W - 36.0f;
+    float col = panel_label_col(font, content_w);
+    float bottom = h - 10.0f;
+    float ty = 54.0f;
+    enum { MODE_NORMAL, MODE_MESSAGE, MODE_MOTIVO } mode = MODE_NORMAL;
     const char *p = text;
-    while (*p && ty + lh < h) {
+    while (*p && ty < bottom) {
         const char *nl = strchr(p, '\n');
         size_t len = nl ? (size_t)(nl - p) : strlen(p);
-        draw_text(ren, font, tx, ty, p, len, body);
-        ty += lh;
+        while (len > 0 && p[len - 1] == '\r')
+            len--;
+        if (len == 0) {
+            ty += 6.0f;
+            if (nl)
+                p = nl + 1;
+            else
+                break;
+            continue;
+        }
+        const char *rest = NULL;
+        size_t rest_len = 0;
+        if (line_prefix(p, len, "selezione: branch ", &rest, &rest_len)) {
+            mode = MODE_NORMAL;
+            TTF_SetFontStyle(font, TTF_STYLE_BOLD);
+            TTF_SetFontSize(font, 9.5f);
+            SDL_Color cap = { 118, 206, 160, 255 };
+            draw_text(ren, font, tx, ty, "BRANCH SELEZIONATO", 18, cap);
+            ty += 14.0f;
+            TTF_SetFontSize(font, 15.0f);
+            TTF_SetFontStyle(font, TTF_STYLE_BOLD);
+            SDL_Color vc = { 156, 238, 190, 255 };
+            draw_wrapped_line(ren, font, tx, &ty, content_w, rest, rest_len,
+                              vc, 20.0f, bottom);
+            ty += 6.0f;
+        } else if (line_prefix(p, len, "commit: ", &rest, &rest_len)) {
+            mode = MODE_NORMAL;
+            TTF_SetFontStyle(font, TTF_STYLE_BOLD);
+            TTF_SetFontSize(font, 9.5f);
+            SDL_Color cap = { 118, 132, 158, 255 };
+            draw_text(ren, font, tx, ty, "COMMIT", 6, cap);
+            ty += 14.0f;
+            TTF_SetFontSize(font, 12.0f);
+            TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
+            SDL_Color vc = { 142, 214, 242, 255 };
+            draw_wrapped_line(ren, font, tx, &ty, content_w, rest, rest_len, vc,
+                              16.0f, bottom);
+            ty += 5.0f;
+        } else if (line_prefix(p, len, "autore: ", &rest, &rest_len)) {
+            mode = MODE_NORMAL;
+            SDL_Color vc = { 222, 228, 240, 255 };
+            draw_field(ren, font, tx, &ty, content_w, col, bottom, "AUTORE",
+                       rest, rest_len, vc, false);
+        } else if (line_prefix(p, len, "data:", &rest, &rest_len)) {
+            while (rest_len > 0 && *rest == ' ') {
+                rest++;
+                rest_len--;
+            }
+            mode = MODE_NORMAL;
+            SDL_Color vc = { 168, 178, 198, 255 };
+            draw_field(ren, font, tx, &ty, content_w, col, bottom, "DATA", rest,
+                       rest_len, vc, false);
+        } else if (len == 10 && strncmp(p, "messaggio:", 10) == 0) {
+            mode = MODE_MESSAGE;
+            ty += 2.0f;
+            draw_section_header(ren, font, tx, &ty, content_w, "MESSAGGIO");
+        } else if (line_prefix(p, len, "genitori:", &rest, &rest_len)) {
+            while (rest_len > 0 && *rest == ' ') {
+                rest++;
+                rest_len--;
+            }
+            mode = MODE_NORMAL;
+            SDL_Color vc = { 206, 214, 230, 255 };
+            draw_field(ren, font, tx, &ty, content_w, col, bottom, "GENITORI",
+                       rest, rest_len, vc, false);
+        } else if (line_prefix(p, len, "riferimenti:", &rest, &rest_len)) {
+            while (rest_len > 0 && *rest == ' ') {
+                rest++;
+                rest_len--;
+            }
+            mode = MODE_NORMAL;
+            SDL_Color vc = { 206, 214, 230, 255 };
+            draw_field(ren, font, tx, &ty, content_w, col, bottom,
+                       "RIFERIMENTI", rest, rest_len, vc, false);
+        } else if (line_prefix(p, len, "ramo: ", &rest, &rest_len)) {
+            mode = MODE_NORMAL;
+            SDL_Color vc = { 226, 232, 244, 255 };
+            draw_field(ren, font, tx, &ty, content_w, col, bottom, "RAMO",
+                       rest, rest_len, vc, true);
+        } else if (line_prefix(p, len, "stato: ", &rest, &rest_len)) {
+            mode = MODE_NORMAL;
+            SDL_Color vc = { 200, 208, 224, 255 };
+            if (rest_len >= 5 && memcmp(rest, "certo", 5) == 0)
+                vc = (SDL_Color){ 136, 220, 164, 255 };
+            else if (rest_len >= 11 && memcmp(rest, "configurato", 11) == 0)
+                vc = (SDL_Color){ 132, 190, 240, 255 };
+            else if (rest_len >= 7 && memcmp(rest, "dedotto", 7) == 0)
+                vc = (SDL_Color){ 126, 210, 214, 255 };
+            else if (rest_len >= 7 && memcmp(rest, "ambiguo", 7) == 0)
+                vc = (SDL_Color){ 238, 198, 116, 255 };
+            draw_field(ren, font, tx, &ty, content_w, col, bottom, "STATO",
+                       rest, rest_len, vc, false);
+        } else if (line_prefix(p, len, "motivo: ", &rest, &rest_len)) {
+            mode = MODE_MOTIVO;
+            SDL_Color vc = { 184, 194, 212, 255 };
+            draw_field(ren, font, tx, &ty, content_w, col, bottom, "MOTIVO",
+                       rest, rest_len, vc, false);
+        } else if (line_prefix(p, len, "padre suggerito: ", &rest,
+                               &rest_len)) {
+            mode = MODE_NORMAL;
+            SDL_Color vc = { 238, 198, 116, 255 };
+            draw_field(ren, font, tx, &ty, content_w, col, bottom,
+                       "PADRE SUGGERITO", rest, rest_len, vc, false);
+        } else if (mode == MODE_MESSAGE) {
+            TTF_SetFontSize(font, 12.5f);
+            TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
+            SDL_Color vc = { 226, 232, 242, 255 };
+            draw_wrapped_line(ren, font, tx, &ty, content_w, p, len, vc, 17.0f,
+                              bottom);
+        } else if (mode == MODE_MOTIVO) {
+            TTF_SetFontSize(font, 11.5f);
+            TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
+            SDL_Color vc = { 176, 186, 204, 255 };
+            float maxw = content_w - col;
+            if (maxw < 40.0f)
+                maxw = 40.0f;
+            draw_wrapped_line(ren, font, tx + col, &ty, maxw, p, len, vc,
+                              15.5f, bottom);
+        } else {
+            TTF_SetFontSize(font, 12.0f);
+            TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
+            SDL_Color vc = { 190, 198, 214, 255 };
+            draw_wrapped_line(ren, font, tx, &ty, content_w, p, len, vc, 17.0f,
+                              bottom);
+        }
         if (!nl)
             break;
         p = nl + 1;
     }
+    SDL_SetRenderClipRect(ren, NULL);
+    TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
     free(text);
 }
 
@@ -928,10 +1467,12 @@ static void draw_frame(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
     SDL_RenderClear(ren);
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
 
-    double vis_rows = (v->height + 2 * MARGIN_Y) / (ROW_H * v->zoom);
-    double vis_cols = (v->width + 2 * MARGIN_X) / (LANE_W * v->zoom);
-    double r0 = v->off_y - 1, r1 = v->off_y + vis_rows + 1;
-    double c0 = v->off_x - 1, c1 = v->off_x + vis_cols + 1;
+    double margin_rows = MARGIN_Y / (ROW_H * v->zoom);
+    double margin_cols = MARGIN_X / (LANE_W * v->zoom);
+    double r0 = v->off_y - margin_rows - 1.0;
+    double r1 = r0 + view_span_y(v) + 2.0 * margin_rows + 2.0;
+    double c0 = v->off_x - margin_cols - 1.0;
+    double c1 = c0 + view_span_x(v) + 2.0 * margin_cols + 2.0;
 
     /* archi: sotto i punti, cosi' i nodi restano leggibili */
     for (size_t i = 0; i < m->sc.line_count; i++) {
@@ -962,22 +1503,23 @@ static void draw_frame(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
             }
         }
         uint8_t rgb[3];
-        render_lane_color(ln->lane, rgb);
-        Uint8 alpha = 205;
-        float w = 3.0f * (float)v->zoom;
+        render_line_color(ln, rgb);
+        Uint8 alpha = 178;
+        float w = 1.6f * (float)v->zoom;
         if (ln->kind == RENDER_LINE_MERGE_PARENT) {
-            /* il merge non e' una catena: piu' sottile e piu' trasparente,
-             * cosi' non sembra puntare alla punta del branch */
-            alpha = 140;
-            w = 1.6f * (float)v->zoom;
+            /* il merge non e' una catena: piu' sottile, freddo e trasparente,
+             * cosi' resta distinto ma non domina il grafo */
+            alpha = 138;
+            w = 1.1f * (float)v->zoom;
         } else if (ln->dashed) {
-            w = 2.0f;
+            alpha = 200;
+            w = 1.3f * (float)v->zoom;
         }
         if (hot) {
             alpha = 255;
-            w = 4.0f * (float)v->zoom;
+            w = 2.5f * (float)v->zoom;
         } else if (dim) {
-            alpha = 55;
+            alpha = 45;
         }
         SDL_SetRenderDrawColor(ren, rgb[0], rgb[1], rgb[2], alpha);
         stroke_path(ren, v, ln, w);
@@ -1014,8 +1556,8 @@ static void draw_frame(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
         if (d->merge_target) {
             /* anello della destinazione di un merge: dice dove arriva davvero
              * l'arco anche se il branch prosegue oltre */
-            SDL_SetRenderDrawColor(ren, 188, 196, 214, alpha);
-            fill_circle(ren, cx, cy, r + 2.2f * (float)v->zoom);
+            SDL_SetRenderDrawColor(ren, 150, 170, 196, alpha);
+            fill_circle(ren, cx, cy, r + 2.1f * (float)v->zoom);
         }
         if (d->anon) {
             SDL_SetRenderDrawColor(ren, (Uint8)(rgb[0] / 2 + 60),
@@ -1027,48 +1569,26 @@ static void draw_frame(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
         fill_circle(ren, cx, cy, r);
     }
 
-    /* etichette dei riferimenti: gruppi uniti, impilati con lo slot */
-    if (font && v->zoom >= 0.5) {
-        TTF_SetFontSize(font, LABEL_PT * (float)v->zoom);
-        int fh = TTF_GetFontHeight(font);
-        /* lo slot vale una riga di scena, come nel hit-test; anche il padding
-         * scala con lo zoom, cosi' il rettangolo disegnato resta coerente */
-        float slot_h = ROW_H * (float)v->zoom;
-        float pad = LABEL_PAD * (float)v->zoom;
-        float label_h = (float)fh + 2.0f * pad;
+    /* etichette dei riferimenti: nodi arrotondati, gruppi uniti e impilati
+     * senza sovrapposizioni (slot calcolati da render_relayout_labels) */
+    if (font && v->zoom >= LABEL_MIN_ZOOM) {
+        float label_pt = LABEL_PT * (float)v->zoom;
+        TTF_SetFontSize(font, label_pt);
         for (size_t i = 0; i < m->sc.anchor_count; i++) {
             const RenderAnchor *a = &m->sc.anchors[i];
-            if (a->row == NO_IDX || (double)a->row < r0 ||
-                (double)a->row > r1)
+            double cy0 = a->p.y + (double)a->slot - a->h / 2.0;
+            double cy1 = cy0 + a->h;
+            double cx0 = a->p.x + RENDER_LABEL_DX;
+            double cx1 = cx0 + a->w;
+            if (cy1 < r0 || cy0 > r1 || cx1 < c0 || cx0 > c1)
                 continue;
             Uint8 alpha = 255;
-            if (app->sel_active && app->sel_is_branch && a->branch != app->sel_branch)
+            if (app->sel_active && app->sel_is_branch &&
+                !render_anchor_has_branch(a, app->sel_branch))
                 alpha = 70;
-            float x = px(v, a->p.x) +
-                      (float)(RENDER_LABEL_DX * LANE_W) * (float)v->zoom;
-            float y = py(v, a->p.y) + (float)a->slot * slot_h - label_h / 2.0f;
-            SDL_Color fg = { 235, 235, 240, 255 };
-            Uint8 br = 30, bgc = 34, bb = 44;
-            if (a->kind == RENDER_LABEL_TAG) {
-                /* tag: colore diverso dai branch */
-                fg.r = 226;
-                fg.g = 200;
-                fg.b = 120;
-                br = 56;
-                bgc = 46;
-                bb = 18;
-            } else if (a->is_head) {
-                fg.r = 255;
-                fg.g = 230;
-                fg.b = 120;
-                br = 60;
-                bgc = 52;
-                bb = 20;
-            } else if (a->has_remote) {
-                fg.r = fg.g = fg.b = 170;
-            }
-            draw_label(ren, font, x, y, pad, fg, br, bgc, bb, alpha, a->text);
+            draw_anchor(ren, font, v, a, label_pt, alpha);
         }
+        TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
     }
 
     if (app->panel_on)
@@ -1093,9 +1613,13 @@ static void handle_click(Model *m, App *app, float mx, float my)
         app_select_commit(m, app, ci);
         return;
     }
-    size_t ai = render_label_at(&m->sc, sx, sy);
+    size_t ai = app->view.zoom >= LABEL_MIN_ZOOM
+                    ? render_label_at(&m->sc, sx, sy)
+                    : NO_IDX;
     if (ai != NO_IDX) {
         const RenderAnchor *a = &m->sc.anchors[ai];
+        /* un'etichetta unita' seleziona il branch rappresentante (HEAD
+         * locale se presente, altrimenti un locale, poi un remoto) */
         if (a->kind == RENDER_LABEL_BRANCH && a->branch != NO_IDX)
             app_select_branch(m, app, a->branch);
         else
@@ -1172,7 +1696,7 @@ static void handle_key(const SDL_KeyboardEvent *k, Model *m, App *app,
         v->off_x = 0;
         v->off_y = 0;
     }
-    view_clamp(v, m->sc.lane_count, m->sc.rows);
+    view_clamp(v, m->sc.extent_x, m->sc.extent_y);
 }
 
 int main(int argc, char **argv)
@@ -1384,8 +1908,7 @@ int main(int argc, char **argv)
                     running = false;
                 else if (ev.type == SDL_EVENT_KEY_DOWN) {
                     if (ev.key.key == SDLK_F5) {
-                        if (!app_reload(&m, &app))
-                            running = false;
+                        app_reload(&m, &app);
                     } else {
                         handle_key(&ev.key, &m, &app, &running);
                     }
@@ -1416,7 +1939,7 @@ int main(int argc, char **argv)
                     } else {
                         app.view.off_y -= ev.wheel.y;
                         app.view.off_x -= ev.wheel.x;
-                        view_clamp(&app.view, m.sc.lane_count, m.sc.rows);
+                        view_clamp(&app.view, m.sc.extent_x, m.sc.extent_y);
                     }
                 } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
                            ev.button.button == SDL_BUTTON_LEFT) {
@@ -1439,7 +1962,7 @@ int main(int argc, char **argv)
                         (ev.motion.y - last_y) / (ROW_H * app.view.zoom);
                     last_x = ev.motion.x;
                     last_y = ev.motion.y;
-                    view_clamp(&app.view, m.sc.lane_count, m.sc.rows);
+                    view_clamp(&app.view, m.sc.extent_x, m.sc.extent_y);
                 }
             } while (SDL_PollEvent(&ev));
             SDL_GetWindowSizeInPixels(win, &app.win_w, &app.win_h);

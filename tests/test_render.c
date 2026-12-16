@@ -371,6 +371,32 @@ static void test_palette(void)
     CHECK(memcmp(a, b, 3) != 0, "corsie adiacenti con colori diversi");
 }
 
+static void test_line_colors(void)
+{
+    RenderLine chain, merge, amb;
+    memset(&chain, 0, sizeof chain);
+    memset(&merge, 0, sizeof merge);
+    memset(&amb, 0, sizeof amb);
+    chain.lane = merge.lane = amb.lane = 2;
+    chain.kind = RENDER_LINE_FIRST_PARENT;
+    merge.kind = RENDER_LINE_MERGE_PARENT;
+    amb.kind = RENDER_LINE_BRANCH;
+    amb.dashed = true;
+
+    uint8_t c[3], m[3], a[3], raw[3];
+    render_line_color(&chain, c);
+    render_line_color(&merge, m);
+    render_line_color(&amb, a);
+    render_lane_color(2, raw);
+    CHECK(memcmp(c, raw, 3) != 0, "colore linea: catena attenuata");
+    CHECK(memcmp(c, m, 3) != 0, "colore linea: merge distinto dalla catena");
+    CHECK(memcmp(c, a, 3) != 0,
+          "colore linea: relazione ambigua distinta dalla catena");
+    uint8_t c2[3];
+    render_line_color(&chain, c2);
+    CHECK(memcmp(c, c2, 3) == 0, "colore linea deterministico");
+}
+
 /* ---- caricamento comune --------------------------------------------------- */
 
 static bool build_layout(const char *repo, GitData *data, GraphConfig *cfg,
@@ -488,6 +514,190 @@ static bool rects_overlap(const RenderAnchor *a, const RenderAnchor *b)
     label_rect(a, &ax0, &ay0, &ax1, &ay1);
     label_rect(b, &bx0, &by0, &bx1, &by1);
     return ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1;
+}
+
+/* Rettangolo reale (testo + padding) usato dal disegnatore e dall'hit-test. */
+static bool actual_rects_overlap(const RenderAnchor *a, const RenderAnchor *b)
+{
+    double ax0, ay0, ax1, ay1, bx0, by0, bx1, by1;
+    render_label_rect(a, &ax0, &ay0, &ax1, &ay1);
+    render_label_rect(b, &bx0, &by0, &bx1, &by1);
+    return ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1;
+}
+
+/* ---- collisioni fra etichette di commit vicini ----------------------------- */
+
+static void test_label_collisions(void)
+{
+    static const char *const hashes[4] = {
+        "0000000000000000000000000000000000000000",
+        "1111111111111111111111111111111111111111",
+        "2222222222222222222222222222222222222222",
+        "3333333333333333333333333333333333333333",
+    };
+    static const char *const names[3] = {
+        "feature/very-long-branch-name-alpha",
+        "release/another-long-branch-beta",
+        "origin/remote-only-branch-gamma",
+    };
+    static const char *const tags[3] = {
+        "v1.0-long-annotated-tag-name",
+        "v1.1-second-long-tag-name",
+        "v1.2-third-long-tag-name",
+    };
+    GitCommit commits[4];
+    memset(commits, 0, sizeof commits);
+    for (size_t i = 0; i < 4; i++) {
+        commits[i].hash = (char *)hashes[i];
+        commits[i].message = (char *)"m";
+    }
+    GitRef refs[3];
+    memset(refs, 0, sizeof refs);
+    for (size_t i = 0; i < 3; i++) {
+        refs[i].name = (char *)tags[i];
+        refs[i].target = (char *)hashes[i];
+        refs[i].kind = REF_TAG;
+    }
+    StrMap *map = strmap_new();
+    for (size_t i = 0; i < 4; i++)
+        strmap_put(map, hashes[i], (void *)(uintptr_t)(i + 1));
+    GitData data;
+    memset(&data, 0, sizeof data);
+    data.commits = commits;
+    data.commit_count = 4;
+    data.refs = refs;
+    data.ref_count = 3;
+    data.by_hash = map;
+
+    BranchNode branches[3];
+    memset(branches, 0, sizeof branches);
+    for (size_t i = 0; i < 3; i++) {
+        branches[i].name = (char *)names[i];
+        /* HEAD non e' il primo branch in ordine alfabetico: il rappresentante
+         * del gruppo deve comunque preferirlo */
+        branches[i].is_head = (i == 1);
+        branches[i].is_remote = (i == 2);
+    }
+    History hist;
+    memset(&hist, 0, sizeof hist);
+    hist.branches = branches;
+    hist.branch_count = 3;
+
+    LayoutCommit cells[4];
+    memset(cells, 0, sizeof cells);
+    for (size_t i = 0; i < 4; i++) {
+        cells[i].commit = i;
+        cells[i].row = i;
+        cells[i].lane = 0; /* stessa corsia: collisione orizzontale certa */
+        cells[i].owner = 0;
+    }
+    LayoutNode nodes[3];
+    memset(nodes, 0, sizeof nodes);
+    for (size_t i = 0; i < 3; i++) {
+        nodes[i].branch = i;
+        nodes[i].row = i; /* tre commit vicini, uno per riga */
+        nodes[i].lane = 0;
+        nodes[i].label_of = NO_IDX;
+    }
+    Layout lay;
+    memset(&lay, 0, sizeof lay);
+    lay.nodes = nodes;
+    lay.node_count = 3;
+    lay.commits = cells;
+    lay.commit_count = 4;
+    lay.rows = 4;
+    lay.lanes = 1;
+
+    Render sc;
+    render_build(&sc, &data, &hist, &lay, NULL);
+    CHECK(sc.anchor_count == 6,
+          "collisioni: attese 6 etichette (branch+tag per 3 commit), ottenute %zu",
+          sc.anchor_count);
+    CHECK(sc.extent_x > 0.0, "collisioni: extent orizzontale calcolato");
+    for (size_t i = 0; i < sc.anchor_count; i++) {
+        const RenderAnchor *a = &sc.anchors[i];
+        if (a->kind == RENDER_LABEL_BRANCH) {
+            CHECK(a->branch_count >= 1 && a->branches != NULL,
+                  "collisioni: branch del gruppo non registrati");
+            CHECK(render_anchor_has_branch(a, a->branch),
+                  "collisioni: il rappresentante non appartiene al gruppo");
+            if (a->commit == 1)
+                CHECK(a->branch == 1,
+                      "collisioni: il rappresentante non preferisce HEAD");
+        } else {
+            CHECK(a->branch_count == 0 && a->branches == NULL &&
+                      !render_anchor_has_branch(a, 0),
+                  "collisioni: un tag non deve contenere branch");
+        }
+    }
+
+    /* branch e tag sullo stesso commit sono impilati, il branch sopra il tag */
+    for (size_t i = 0; i < sc.anchor_count; i++) {
+        const RenderAnchor *a = &sc.anchors[i];
+        if (a->kind != RENDER_LABEL_BRANCH)
+            continue;
+        bool saw_tag = false;
+        for (size_t j = 0; j < sc.anchor_count; j++) {
+            const RenderAnchor *b = &sc.anchors[j];
+            if (b->commit != a->commit || b->kind != RENDER_LABEL_TAG)
+                continue;
+            saw_tag = true;
+            CHECK(b->slot > a->slot,
+                  "collisioni: il tag non e' sotto il branch sullo stesso commit");
+            CHECK(!actual_rects_overlap(a, b),
+                  "collisioni: branch e tag si sovrappongono sullo stesso commit");
+        }
+        CHECK(saw_tag, "collisioni: tag mancante sullo stesso commit del branch");
+    }
+
+    /* simula le misure reali del font (piu' larghe e alte del nominale) */
+    for (size_t i = 0; i < sc.anchor_count; i++) {
+        RenderAnchor *a = &sc.anchors[i];
+        a->w = 0.45 + 0.42 * (double)strlen(a->text);
+        a->h = 0.95;
+    }
+    render_relayout_labels(&sc);
+
+    bool overlaps = false;
+    for (size_t i = 0; i < sc.anchor_count && !overlaps; i++)
+        for (size_t j = i + 1; j < sc.anchor_count && !overlaps; j++)
+            if (actual_rects_overlap(&sc.anchors[i], &sc.anchors[j]))
+                overlaps = true;
+    CHECK(!overlaps, "collisioni: etichette di commit vicini sovrapposte");
+
+    /* i commit vicini sulla stessa corsia devono essere stati spostati */
+    bool moved = false;
+    for (size_t i = 0; i < sc.anchor_count; i++) {
+        const RenderAnchor *a = &sc.anchors[i];
+        if (a->commit == 1 && a->kind == RENDER_LABEL_BRANCH && a->slot > 0)
+            moved = true;
+    }
+    CHECK(moved, "collisioni: etichetta del commit vicino non spostata");
+
+    /* hit-test coerente con il rettangolo reale di ogni etichetta */
+    for (size_t i = 0; i < sc.anchor_count; i++) {
+        double x0, y0, x1, y1;
+        render_label_rect(&sc.anchors[i], &x0, &y0, &x1, &y1);
+        CHECK(render_label_at(&sc, (x0 + x1) / 2.0, (y0 + y1) / 2.0) == i,
+              "collisioni: hit-test incoerente per l'etichetta %zu", i);
+        CHECK(sc.extent_x >= x1 - 1e-9 && sc.extent_y >= y1 - 1e-9,
+              "collisioni: extent non copre l'etichetta %zu", i);
+    }
+    CHECK(render_label_at(&sc, -5.0, -5.0) == NO_IDX,
+          "collisioni: hit-test fuori dalle etichette");
+
+    /* il ricalcolo e' deterministico (stessi slot a parita' di misure) */
+    size_t slots[6];
+    for (size_t i = 0; i < sc.anchor_count && i < 6; i++)
+        slots[i] = sc.anchors[i].slot;
+    render_relayout_labels(&sc);
+    bool same = true;
+    for (size_t i = 0; i < sc.anchor_count && i < 6; i++)
+        same = same && slots[i] == sc.anchors[i].slot;
+    CHECK(same, "collisioni: secondo ricalcolo diverso");
+
+    render_free(&sc);
+    strmap_free(map);
 }
 
 /* ---- controlli comuni su una scena --------------------------------------- */
@@ -656,6 +866,16 @@ static void check_scene(const char *repo, const char *tag)
                   tag, i);
             break;
         }
+    }
+    /* nessuna sovrapposizione nemmeno fra commit diversi vicini, usando il
+     * rettangolo reale (testo + padding) */
+    {
+        bool global_overlap = false;
+        for (size_t i = 0; i < sc.anchor_count && !global_overlap; i++)
+            for (size_t j = i + 1; j < sc.anchor_count && !global_overlap; j++)
+                if (actual_rects_overlap(&sc.anchors[i], &sc.anchors[j]))
+                    global_overlap = true;
+        CHECK(!global_overlap, "%s: etichette di commit vicini sovrapposte", tag);
     }
     /* copertura: ogni branch e ogni tag con punta nel log compare in
      * un'etichetta del tipo giusto */
@@ -1413,6 +1633,8 @@ int main(int argc, char **argv)
     test_merge_continuation();
     test_empty();
     test_palette();
+    test_label_collisions();
+    test_line_colors();
 
     if (argc >= 2) {
         check_scene(argv[1], "repo di prova");

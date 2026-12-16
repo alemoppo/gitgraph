@@ -881,9 +881,12 @@ bool gitdata_load(GitData *out, const char *path, char *err, size_t err_size)
         }
     }
 
-    /* 2. branch corrente (assente se HEAD e' scollegata) */
+    /* 2. branch corrente (assente se HEAD e' scollegata).
+     * Non usare --short: se esiste anche un tag con lo stesso nome, alcune
+     * versioni di Git restituiscono "heads/main" invece di "main". Il ref
+     * completo e' inequivocabile e lo normalizziamo qui. */
     {
-        const char *args[] = {"-C", repo, "symbolic-ref", "-q", "--short", "HEAD", NULL};
+        const char *args[] = {"-C", repo, "symbolic-ref", "-q", "HEAD", NULL};
         sb_clear(&so);
         sb_clear(&se);
         if (!run_git(args, &so, &se, &code, errbuf, sizeof errbuf)) {
@@ -892,7 +895,10 @@ bool gitdata_load(GitData *out, const char *path, char *err, size_t err_size)
         }
         if (code == 0 && so.len > 0) {
             strip_trailing_newlines(so.data);
-            out->head_branch = xstrdup(so.data);
+            if (strncmp(so.data, "refs/heads/", 11) == 0)
+                out->head_branch = xstrdup(so.data + 11);
+            else
+                out->head_branch = xstrdup(so.data);
         }
     }
 

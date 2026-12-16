@@ -37,10 +37,14 @@
  * compaiono sul commit di main dove sono davvero. I riferimenti dello stesso
  * tipo sullo stesso commit (per esempio un locale e il suo remoto con la stessa
  * punta) si uniscono in una sola etichetta con i nomi separati da ", ". I
- * gruppi dello stesso commit si impilano con uno slot crescente (0 = il piu' in
- * alto), cosi' non si sovrappongono: i branch prima dei tag. I tag sono un
- * gruppo a parte, per colore. `text` e' di proprieta' della scena e si rilascia
- * con render_free().
+ * gruppi dello stesso commit si impilano con uno slot crescente: i branch prima
+ * dei tag. Lo slot e' lo scostamento in righe del centro dell'etichetta dal
+ * commit puntato (0 = centrata sulla riga del commit, valori positivi verso il
+ * basso). La disposizione evita anche le collisioni fra etichette di commit
+ * vicini: usa la larghezza e l'altezza correnti di ogni etichetta (w, h) e
+ * sposta verso il basso solo quanto basta. `render_relayout_labels()` ricalcola
+ * gli slot dopo che il disegnatore ha misurato il testo reale. `text` e' di
+ * proprieta' della scena e si rilascia con render_free().
  *
  * FILTRI. Un filtro e' una maschera di commit visibili passata a render_build
  * (NULL = tutti). La scena si compatta: le righe sono il rango fra i commit
@@ -110,8 +114,13 @@ typedef struct {
     char *text;       /* nomi uniti da ", " (es. "branch1, origin/branch1") */
     bool is_head;     /* un riferimento del gruppo e' il branch corrente */
     bool has_remote;  /* almeno un riferimento del gruppo e' remoto */
-    size_t branch;    /* branch rappresentante del gruppo (il locale, se c'e'),
-                         SIZE_MAX per un gruppo di soli tag */
+    bool has_local;   /* almeno un riferimento del gruppo e' locale */
+    size_t branch;    /* branch rappresentante del gruppo, usato dal click:
+                         preferisce il locale HEAD, poi un locale, poi un
+                         remoto; SIZE_MAX per un gruppo di soli tag */
+    size_t *branches; /* indici di tutti i branch uniti nel gruppo, per la
+                         selezione; NULL per i gruppi di tag */
+    size_t branch_count;
     double w;         /* larghezza in corsie: nominale o misurata dal
                          disegnatore */
     double h;         /* altezza in righe: nominale o misurata dal disegnatore */
@@ -126,13 +135,18 @@ typedef struct {
     size_t anchor_count;
     size_t lane_count;
     size_t rows;
+    double extent_x; /* coordinata di scena piu' a destra da rendere visibile
+                        (corsie o fondo delle etichette), per lo scorrimento */
+    double extent_y; /* coordinata di scena piu' in basso da rendere visibile
+                        (righe o fondo delle etichette), per lo scorrimento */
 } Render;
 
 /* Geometria nominale delle etichette, in unita' di scena: il testo comincia a
  * destra del punto (RENDER_LABEL_DX), ogni carattere vale RENDER_LABEL_CHAR
  * corsie piu' RENDER_LABEL_PAD di margine, e ogni slot occupa una riga. La usa
  * la ricerca sotto il puntatore; il disegnatore puo' sostituire w e h con le
- * misure reali del font, restando nelle stesse unita'. */
+ * misure reali del font, restando nelle stesse unita', e poi richiamare
+ * render_relayout_labels() per far rispettare le nuove misure. */
 #define RENDER_LABEL_DX 0.45
 #define RENDER_LABEL_CHAR 0.30
 #define RENDER_LABEL_PAD 0.45
@@ -143,6 +157,28 @@ typedef struct {
 /* Colore della corsia `lane`: sempre lo stesso per lo stesso indice (palette
  * ciclica). Deterministico, quindi verificabile. */
 void render_lane_color(size_t lane, uint8_t out[3]);
+
+/* Colore semantico di un collegamento: le catene e le diramazioni sono la
+ * versione attenuata del colore della corsia, i merge hanno una tinta fredda
+ * distinta e le relazioni ambigue (tratteggiate) una tinta ocra. Deterministico
+ * e indipendente dal disegnatore. */
+void render_line_color(const RenderLine *line, uint8_t out[3]);
+
+/* Rettangolo in unita' di scena occupato da un'etichetta (testo piu' padding),
+ * La stessa geometria usata dal disegnatore e dalla ricerca sotto il puntatore:
+ * x0 = p.x + RENDER_LABEL_DX, y0 = p.y + slot - h/2, x1 = x0 + w, y1 = y0 + h. */
+void render_label_rect(const RenderAnchor *a, double *x0, double *y0,
+                       double *x1, double *y1);
+
+/* Ricalcola gli slot delle etichette con le larghezze/altezze correnti (w, h),
+ * spostando verso il basso solo le etichette che si sovrapporrebbero a una
+ * gia' sistemata. Mantiene l'ordine dei gruppi dello stesso commit e aggiorna
+ * extent_x/extent_y. Deterministico. */
+void render_relayout_labels(Render *r);
+
+/* Vero se l'etichetta contiene il branch `branch` (identificato come in
+ * History.branches). Per i tag e' sempre falso. */
+bool render_anchor_has_branch(const RenderAnchor *a, size_t branch);
 
 /* Filtro di visibilita' per render_build. */
 typedef struct {

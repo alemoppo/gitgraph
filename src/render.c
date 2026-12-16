@@ -27,6 +27,40 @@ void render_lane_color(size_t lane, uint8_t out[3])
     out[2] = c[2];
 }
 
+static uint8_t mix_channel(uint8_t a, uint8_t b, double t)
+{
+    double v = (double)a * (1.0 - t) + (double)b * t;
+    if (v < 0.0)
+        v = 0.0;
+    if (v > 255.0)
+        v = 255.0;
+    return (uint8_t)(v + 0.5);
+}
+
+void render_line_color(const RenderLine *line, uint8_t out[3])
+{
+    size_t lane = line ? line->lane : 0;
+    const uint8_t *base = g_palette[lane % RENDER_PALETTE_SIZE];
+    RenderLineKind kind = line ? line->kind : RENDER_LINE_FIRST_PARENT;
+    bool dashed = line ? line->dashed : false;
+    if (kind == RENDER_LINE_MERGE_PARENT) {
+        /* merge: tinta fredda, distinta dalle catene ma poco satura */
+        static const uint8_t merge[3] = { 108, 128, 154 };
+        for (int i = 0; i < 3; i++)
+            out[i] = mix_channel(base[i], merge[i], 0.68);
+    } else if (dashed) {
+        /* relazione ambigua: ocra attenuato, riconoscibile dal tratteggio */
+        static const uint8_t ambiguous[3] = { 196, 164, 102 };
+        for (int i = 0; i < 3; i++)
+            out[i] = mix_channel(base[i], ambiguous[i], 0.66);
+    } else {
+        /* catene e diramazioni: colore della corsia meno saturo */
+        static const uint8_t slate[3] = { 84, 92, 108 };
+        for (int i = 0; i < 3; i++)
+            out[i] = mix_channel(base[i], slate[i], 0.46);
+    }
+}
+
 /* Riempie una polilinea secondo la convenzione della scena. Ogni riga ha un
  * solo commit, quindi un tratto orizzontale all'altezza di una riga non
  * attraversa mai un nodo estraneo:
@@ -136,25 +170,45 @@ static void build_labels(Render *out, const GitData *data, const History *hist,
         size_t slot = 0;
         while (i < ne && ents[i].commit == commit) {
             RenderLabelKind kind = ents[i].kind;
-            bool is_head = false, has_remote = false;
+            bool is_head = false, has_remote = false, has_local = false;
             size_t rep = NO_IDX;
             bool rep_remote = true;
+            bool rep_head = false;
+            size_t group_begin = i;
             StrBuf sb;
             sb_init(&sb);
             while (i < ne && ents[i].commit == commit && ents[i].kind == kind) {
                 if (sb.len)
                     sb_append(&sb, ", ");
                 sb_append(&sb, ents[i].name);
-                if (kind == RENDER_LABEL_BRANCH &&
-                    (rep == NO_IDX || (rep_remote && !ents[i].is_remote))) {
-                    rep = ents[i].branch;
-                    rep_remote = ents[i].is_remote;
+                if (kind == RENDER_LABEL_BRANCH) {
+                    /* rappresentante: prima il locale che e' HEAD, poi un
+                     * locale qualsiasi, infine un remoto */
+                    bool better = rep == NO_IDX;
+                    if (!better && rep_remote && !ents[i].is_remote)
+                        better = true;
+                    else if (!better && !rep_head && !ents[i].is_remote &&
+                             ents[i].is_head)
+                        better = true;
+                    if (better) {
+                        rep = ents[i].branch;
+                        rep_remote = ents[i].is_remote;
+                        rep_head = ents[i].is_head;
+                    }
                 }
                 is_head = is_head || ents[i].is_head;
                 has_remote = has_remote || ents[i].is_remote;
+                if (kind == RENDER_LABEL_BRANCH && !ents[i].is_remote)
+                    has_local = true;
                 i++;
             }
             RenderAnchor *an = &out->anchors[gi++];
+            if (kind == RENDER_LABEL_BRANCH && i > group_begin) {
+                an->branches = xmalloc((i - group_begin) * sizeof(size_t));
+                an->branch_count = i - group_begin;
+                for (size_t k = 0; k < an->branch_count; k++)
+                    an->branches[k] = ents[group_begin + k].branch;
+            }
             an->p.x = (double)lane_of[lay->commits[commit].lane];
             an->p.y = (double)row_of[commit];
             an->row = row_of[commit];
@@ -164,6 +218,7 @@ static void build_labels(Render *out, const GitData *data, const History *hist,
             an->text = sb.data; /* il buffer passa alla scena */
             an->is_head = is_head;
             an->has_remote = has_remote;
+            an->has_local = has_local;
             an->branch = rep;
             an->w = RENDER_LABEL_PAD +
                     RENDER_LABEL_CHAR * (double)strlen(sb.data);
@@ -172,6 +227,83 @@ static void build_labels(Render *out, const GitData *data, const History *hist,
     }
     out->anchor_count = gi;
     free(ents);
+}
+
+void render_label_rect(const RenderAnchor *a, double *x0, double *y0,
+                       double *x1, double *y1)
+{
+    if (x0)
+        *x0 = a->p.x + RENDER_LABEL_DX;
+    if (y0)
+        *y0 = a->p.y + (double)a->slot - a->h / 2.0;
+    if (x1)
+        *x1 = a->p.x + RENDER_LABEL_DX + a->w;
+    if (y1)
+        *y1 = a->p.y + (double)a->slot + a->h / 2.0;
+}
+
+/* Distanza minima fra due rettangoli di etichette, in unita' di scena. */
+#define LABEL_GAP_X 0.06
+#define LABEL_GAP_Y 0.02
+
+static bool anchor_overlaps(const RenderAnchor *a, const RenderAnchor *b)
+{
+    double ax0, ay0, ax1, ay1, bx0, by0, bx1, by1;
+    render_label_rect(a, &ax0, &ay0, &ax1, &ay1);
+    render_label_rect(b, &bx0, &by0, &bx1, &by1);
+    return ax0 < bx1 + LABEL_GAP_X && bx0 < ax1 + LABEL_GAP_X &&
+           ay0 < by1 + LABEL_GAP_Y && by0 < ay1 + LABEL_GAP_Y;
+}
+
+static void update_extent(Render *r)
+{
+    double ex = r->lane_count > 0 ? (double)(r->lane_count - 1) : 0.0;
+    double ey = r->rows > 0 ? (double)(r->rows - 1) : 0.0;
+    for (size_t i = 0; i < r->anchor_count; i++) {
+        double x0, y0, x1, y1;
+        render_label_rect(&r->anchors[i], &x0, &y0, &x1, &y1);
+        (void)x0;
+        (void)y0;
+        if (x1 + 0.15 > ex)
+            ex = x1 + 0.15;
+        if (y1 + 0.15 > ey)
+            ey = y1 + 0.15;
+    }
+    r->extent_x = ex;
+    r->extent_y = ey;
+}
+
+void render_relayout_labels(Render *r)
+{
+    if (!r)
+        return;
+    size_t prev_commit = NO_IDX;
+    size_t prev_slot = 0;
+    for (size_t i = 0; i < r->anchor_count; i++) {
+        RenderAnchor *a = &r->anchors[i];
+        if (a->w <= 0.0)
+            a->w = RENDER_LABEL_PAD;
+        if (a->h <= 0.0)
+            a->h = RENDER_LABEL_H;
+        size_t min_slot = (a->commit == prev_commit) ? prev_slot + 1 : 0;
+        size_t slot = min_slot;
+        for (;;) {
+            a->slot = slot;
+            bool hit = false;
+            for (size_t j = 0; j < i; j++) {
+                if (anchor_overlaps(a, &r->anchors[j])) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit)
+                break;
+            slot++;
+        }
+        prev_commit = a->commit;
+        prev_slot = slot;
+    }
+    update_extent(r);
 }
 
 /* Raggiungibilita' in avanti dai genitori: segna i commit visibili partendo
@@ -388,17 +520,30 @@ void render_build(Render *out, const GitData *data, const History *hist,
      * dello stesso commit si impilano con uno slot crescente (branch prima dei
      * tag). */
     build_labels(out, data, hist, lay, row_of, lane_of, flags);
+    render_relayout_labels(out);
     free(row_of);
     free(lane_of);
     free(used);
+}
+
+bool render_anchor_has_branch(const RenderAnchor *a, size_t branch)
+{
+    if (!a || a->kind != RENDER_LABEL_BRANCH)
+        return false;
+    for (size_t i = 0; i < a->branch_count; i++)
+        if (a->branches[i] == branch)
+            return true;
+    return false;
 }
 
 void render_free(Render *r)
 {
     if (!r)
         return;
-    for (size_t i = 0; i < r->anchor_count; i++)
+    for (size_t i = 0; i < r->anchor_count; i++) {
         free(r->anchors[i].text);
+        free(r->anchors[i].branches);
+    }
     free(r->dots);
     free(r->lines);
     free(r->anchors);
@@ -443,10 +588,9 @@ size_t render_label_at(const Render *r, double x, double y)
         return NO_IDX;
     /* dal fondo: l'ultimo gruppo disegnato e' quello col slot piu' alto */
     for (size_t i = r->anchor_count; i > 0; i--) {
-        const RenderAnchor *a = &r->anchors[i - 1];
-        double x0 = a->p.x + RENDER_LABEL_DX;
-        double y0 = a->p.y + (double)a->slot - a->h / 2.0;
-        if (x >= x0 && x <= x0 + a->w && y >= y0 && y <= y0 + a->h)
+        double x0, y0, x1, y1;
+        render_label_rect(&r->anchors[i - 1], &x0, &y0, &x1, &y1);
+        if (x >= x0 && x <= x1 && y >= y0 && y <= y1)
             return i - 1;
     }
     return NO_IDX;
