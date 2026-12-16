@@ -167,7 +167,7 @@ static void build_labels(Render *out, const GitData *data, const History *hist,
     size_t gi = 0;
     for (size_t i = 0; i < ne;) {
         size_t commit = ents[i].commit;
-        size_t slot = 0;
+        int slot = 0;
         while (i < ne && ents[i].commit == commit) {
             RenderLabelKind kind = ents[i].kind;
             bool is_head = false, has_remote = false, has_local = false;
@@ -273,35 +273,122 @@ static void update_extent(Render *r)
     r->extent_y = ey;
 }
 
+/* Prova a sistemare il gruppo [begin, end) con il primo ancoraggio a `base`.
+ * Restituisce false se un'etichetta del gruppo entrerebbe in collisione con una
+ * gia' sistemata prima del gruppo (in tal caso chiamante prova un altro base).
+ * Le collisioni interne al gruppo si risolvono aumentando lo slot, cosi'
+ * branch e tag restano impilati anche con misure del font inattese. */
+static bool place_group_base(Render *r, size_t begin, size_t end, int base)
+{
+    int prev_slot = 0;
+    for (size_t k = begin; k < end; k++) {
+        RenderAnchor *a = &r->anchors[k];
+        int slot = (k == begin) ? base : prev_slot + 1;
+        for (;;) {
+            a->slot = slot;
+            bool hit_any = false;
+            bool hit_prior = false;
+            for (size_t j = 0; j < k; j++) {
+                if (anchor_overlaps(a, &r->anchors[j])) {
+                    hit_any = true;
+                    if (j < begin) {
+                        hit_prior = true;
+                        break;
+                    }
+                }
+            }
+            if (hit_prior)
+                return false;
+            if (!hit_any)
+                break;
+            slot++;
+        }
+        prev_slot = slot;
+    }
+    return true;
+}
+
+/* Base sotto la quale il gruppo [begin, end) non tocca nessuna etichetta gia'
+ * sistemata, qualunque sia l'altezza dei suoi membri. Serve da fallback e
+ * garantisce che la ricerca di una posizione termini sempre. */
+static int group_fallback_base(const Render *r, size_t begin, size_t end,
+                               int row)
+{
+    const RenderAnchor *first = &r->anchors[begin];
+    double need = -(double)row;
+    if (begin > 0) {
+        double prior_bottom = first->p.y - first->h / 2.0;
+        for (size_t j = 0; j < begin; j++) {
+            const RenderAnchor *p = &r->anchors[j];
+            double bottom = p->p.y + (double)p->slot + p->h / 2.0;
+            if (bottom > prior_bottom)
+                prior_bottom = bottom;
+        }
+        double max_half = first->h / 2.0;
+        for (size_t k = begin; k < end; k++) {
+            double half = r->anchors[k].h / 2.0 -
+                          (double)(k - begin);
+            if (half > max_half)
+                max_half = half;
+        }
+        need = prior_bottom + LABEL_GAP_Y + max_half - first->p.y;
+        if (need < -(double)row)
+            need = -(double)row;
+    }
+    int base = (int)need;
+    if ((double)base < need)
+        base++;
+    return base;
+}
+
 void render_relayout_labels(Render *r)
 {
     if (!r)
         return;
-    size_t prev_commit = NO_IDX;
-    size_t prev_slot = 0;
-    for (size_t i = 0; i < r->anchor_count; i++) {
-        RenderAnchor *a = &r->anchors[i];
-        if (a->w <= 0.0)
-            a->w = RENDER_LABEL_PAD;
-        if (a->h <= 0.0)
-            a->h = RENDER_LABEL_H;
-        size_t min_slot = (a->commit == prev_commit) ? prev_slot + 1 : 0;
-        size_t slot = min_slot;
-        for (;;) {
-            a->slot = slot;
-            bool hit = false;
-            for (size_t j = 0; j < i; j++) {
-                if (anchor_overlaps(a, &r->anchors[j])) {
-                    hit = true;
-                    break;
-                }
-            }
-            if (!hit)
-                break;
-            slot++;
+    size_t i = 0;
+    while (i < r->anchor_count) {
+        size_t begin = i;
+        size_t commit = r->anchors[i].commit;
+        while (i < r->anchor_count && r->anchors[i].commit == commit) {
+            RenderAnchor *a = &r->anchors[i];
+            if (a->w <= 0.0)
+                a->w = RENDER_LABEL_PAD;
+            if (a->h <= 0.0)
+                a->h = RENDER_LABEL_H;
+            i++;
         }
-        prev_commit = a->commit;
-        prev_slot = slot;
+        size_t len = i - begin;
+        int row_i = (int)r->anchors[begin].p.y;
+        /* posizione centrata del gruppo: per len=1 e len=2 parte da 0 */
+        int center_base = -((int)(len - 1) / 2);
+        if (center_base < -row_i)
+            center_base = -row_i;
+        int fallback = group_fallback_base(r, begin, i, row_i);
+        if (fallback < center_base)
+            fallback = center_base;
+        /* cerca base centrata, poi +1, -1, +2, -2...; non sale sopra la
+         * riga 0 del grafo e ha un numero finito di tentativi */
+        int max_attempt = 2 * (fallback - center_base) + 2;
+        bool placed = false;
+        for (int attempt = 0; attempt <= max_attempt; attempt++) {
+            int step = (attempt + 1) / 2;
+            int off;
+            if (attempt == 0)
+                off = 0;
+            else if (attempt % 2 == 1)
+                off = step;
+            else
+                off = -step;
+            int base = center_base + off;
+            if (base < -row_i)
+                continue;
+            if (place_group_base(r, begin, i, base)) {
+                placed = true;
+                break;
+            }
+        }
+        if (!placed)
+            place_group_base(r, begin, i, fallback);
     }
     update_extent(r);
 }

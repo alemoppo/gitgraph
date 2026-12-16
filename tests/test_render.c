@@ -674,10 +674,13 @@ static void test_label_collisions(void)
     }
     CHECK(moved, "collisioni: etichetta del commit vicino non spostata");
 
-    /* hit-test coerente con il rettangolo reale di ogni etichetta */
+    /* hit-test coerente con il rettangolo reale di ogni etichetta; il centro
+     * non sale mai sopra la riga 0 del grafo */
     for (size_t i = 0; i < sc.anchor_count; i++) {
         double x0, y0, x1, y1;
         render_label_rect(&sc.anchors[i], &x0, &y0, &x1, &y1);
+        CHECK(sc.anchors[i].slot >= -(int)sc.anchors[i].p.y,
+              "collisioni: etichetta %zu sopra la riga 0", i);
         CHECK(render_label_at(&sc, (x0 + x1) / 2.0, (y0 + y1) / 2.0) == i,
               "collisioni: hit-test incoerente per l'etichetta %zu", i);
         CHECK(sc.extent_x >= x1 - 1e-9 && sc.extent_y >= y1 - 1e-9,
@@ -687,7 +690,7 @@ static void test_label_collisions(void)
           "collisioni: hit-test fuori dalle etichette");
 
     /* il ricalcolo e' deterministico (stessi slot a parita' di misure) */
-    size_t slots[6];
+    int slots[6];
     for (size_t i = 0; i < sc.anchor_count && i < 6; i++)
         slots[i] = sc.anchors[i].slot;
     render_relayout_labels(&sc);
@@ -868,7 +871,8 @@ static void check_scene(const char *repo, const char *tag)
         }
     }
     /* nessuna sovrapposizione nemmeno fra commit diversi vicini, usando il
-     * rettangolo reale (testo + padding) */
+     * rettangolo reale (testo + padding), e extent di scorrimento sufficiente
+     * a raggiungere tutte le etichette e l'ultima riga/corsia */
     {
         bool global_overlap = false;
         for (size_t i = 0; i < sc.anchor_count && !global_overlap; i++)
@@ -876,6 +880,21 @@ static void check_scene(const char *repo, const char *tag)
                 if (actual_rects_overlap(&sc.anchors[i], &sc.anchors[j]))
                     global_overlap = true;
         CHECK(!global_overlap, "%s: etichette di commit vicini sovrapposte", tag);
+        CHECK(sc.extent_x >= (sc.lane_count > 0
+                                  ? (double)(sc.lane_count - 1)
+                                  : 0.0) - 1e-9,
+              "%s: extent_x non copre le corsie", tag);
+        CHECK(sc.extent_y >= (sc.rows > 0 ? (double)(sc.rows - 1) : 0.0) -
+                                1e-9,
+              "%s: extent_y non copre le righe", tag);
+        for (size_t i = 0; i < sc.anchor_count; i++) {
+            double x0, y0, x1, y1;
+            render_label_rect(&sc.anchors[i], &x0, &y0, &x1, &y1);
+            (void)x0;
+            (void)y0;
+            CHECK(sc.extent_x >= x1 - 1e-9 && sc.extent_y >= y1 - 1e-9,
+                  "%s: extent non copre l'etichetta %zu", tag, i);
+        }
     }
     /* copertura: ogni branch e ogni tag con punta nel log compare in
      * un'etichetta del tipo giusto */

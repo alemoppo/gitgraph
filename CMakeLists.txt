@@ -271,6 +271,31 @@ if(GG_GUI_OK)
                          PASS_REGULAR_EXPRESSION "render:"
                          TIMEOUT 120)
 
+    # Finestra piccola con pannello e selezione: esercita focus/clamp della
+    # vista, wrapping e clipping dei dettagli e cache delle texture su piu'
+    # fotogrammi.
+    add_test(NAME gui_headless_panel
+             COMMAND gitgraph --headless --frames 2 --width 520 --height 320
+                     --select main
+                     --screenshot "${CMAKE_CURRENT_BINARY_DIR}/gui_headless_panel.bmp"
+                     "${GG_TEST_REPO}")
+    set_tests_properties(gui_headless_panel PROPERTIES
+                         FIXTURES_REQUIRED testrepo
+                         PASS_REGULAR_EXPRESSION "screenshot:"
+                         TIMEOUT 120)
+
+    # Vista filtrata (senza remoti) su finestra piccola: ricostruisce la scena
+    # e ricalcola gli extent mantenendo la selezione possibile.
+    add_test(NAME gui_headless_filter
+             COMMAND gitgraph --headless --frames 2 --width 420 --height 260
+                     --filter local
+                     --screenshot "${CMAKE_CURRENT_BINARY_DIR}/gui_headless_filter.bmp"
+                     "${GG_TEST_REPO}")
+    set_tests_properties(gui_headless_filter PROPERTIES
+                         FIXTURES_REQUIRED testrepo
+                         PASS_REGULAR_EXPRESSION "screenshot:"
+                         TIMEOUT 120)
+
     # Senza argomenti, in modalita' headless, resta la directory corrente:
     # la schermata iniziale e' solo interattiva e non deve rompere gli script.
     add_test(NAME gui_headless_default_cwd

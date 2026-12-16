@@ -109,7 +109,9 @@ typedef struct {
     RenderPt p;     /* corsia e riga del commit puntato */
     size_t row;     /* riga del commit puntato, SIZE_MAX se fuori dal log */
     size_t commit;  /* indice del commit puntato, SIZE_MAX se fuori dal log */
-    size_t slot;    /* posizione nella pila dello stesso commit (0 = in alto) */
+    int slot;       /* scostamento in righe del centro dell'etichetta dal
+                       commit puntato (0 = centrata sulla riga del commit,
+                       valori positivi verso il basso, negativi verso l'alto) */
     RenderLabelKind kind;
     char *text;       /* nomi uniti da ", " (es. "branch1, origin/branch1") */
     bool is_head;     /* un riferimento del gruppo e' il branch corrente */
@@ -170,10 +172,12 @@ void render_line_color(const RenderLine *line, uint8_t out[3]);
 void render_label_rect(const RenderAnchor *a, double *x0, double *y0,
                        double *x1, double *y1);
 
-/* Ricalcola gli slot delle etichette con le larghezze/altezze correnti (w, h),
- * spostando verso il basso solo le etichette che si sovrapporrebbero a una
- * gia' sistemata. Mantiene l'ordine dei gruppi dello stesso commit e aggiorna
- * extent_x/extent_y. Deterministico. */
+/* Ricalcola gli slot delle etichette con le larghezze/altezze correnti (w, h).
+ * Per ogni commit prova prima la posizione centrata, poi via via uno slot in
+ * basso e uno in alto finche' il gruppo non entra senza sovrapporsi a quelli
+ * gia' sistemati (senza uscire sopra la riga 0). I gruppi dello stesso commit
+ * restano impilati con il branch sopra il tag. Aggiorna extent_x/extent_y.
+ * Deterministico. */
 void render_relayout_labels(Render *r);
 
 /* Vero se l'etichetta contiene il branch `branch` (identificato come in

@@ -87,6 +87,17 @@ typedef struct {
     Render sc;
 } Model;
 
+/* Cache delle texture di testo delle etichette, con politica LRU semplice:
+ * testo, stile semantico e dimensione (quantizzata a 1/4 di punto) formano la
+ * chiave. Evita di ricreare surface e texture a ogni fotogramma. */
+typedef struct {
+    char *key;
+    SDL_Texture *tex;
+    int w;
+    int h;
+    unsigned long long used;
+} LabelTex;
+
 typedef enum {
     FILTER_NONE,
     FILTER_LOCAL,    /* nasconde i riferimenti remoti */
@@ -108,6 +119,10 @@ typedef struct {
     char *repo_owned;     /* copia di repo, sostituibile con un drag&drop */
     char notice[256];     /* ultimo messaggio (percorso non valido, ecc.) */
     TTF_Font *font;       /* per misurare le etichette dopo un rebuild */
+    LabelTex *ltex;       /* cache texture testo delle etichette */
+    size_t ltex_count;
+    size_t ltex_cap;
+    unsigned long long ltex_tick;
 } App;
 
 /* Il dialogo di SDL e' asincrono e il callback puo' arrivare da un altro
@@ -339,6 +354,7 @@ static void draw_text(SDL_Renderer *ren, TTF_Font *font, float x, float y,
 /* Stile semantico di un'etichetta: colore legato al significato del riferimento
  * (branch locale, remoto, misto, HEAD, tag), non alla corsia. */
 typedef struct {
+    int id;            /* identificatore dello stile per la cache texture */
     Uint8 fr, fg, fb; /* riempimento */
     Uint8 br, bg, bb; /* bordo */
     Uint8 tr, tg, tb; /* testo */
@@ -351,12 +367,14 @@ static void anchor_style(const RenderAnchor *a, LabelStyle *st)
     memset(st, 0, sizeof *st);
     if (a->kind == RENDER_LABEL_TAG) {
         /* tag: giallo/ocra, come la nota di TortoiseSVN */
+        st->id = 4;
         st->fr = 54; st->fg = 47; st->fb = 18;
         st->br = 224; st->bg = 192; st->bb = 72;
         st->tr = 252; st->tg = 238; st->tb = 170;
         st->border_w = 1.4f;
     } else if (a->is_head) {
         /* HEAD: rosso corallo, bordo piu' spesso e testo in grassetto */
+        st->id = 3;
         st->fr = 84; st->fg = 34; st->fb = 42;
         st->br = 245; st->bg = 124; st->bb = 132;
         st->tr = 255; st->tg = 236; st->tb = 238;
@@ -364,18 +382,21 @@ static void anchor_style(const RenderAnchor *a, LabelStyle *st)
         st->bold = true;
     } else if (a->has_local && a->has_remote) {
         /* locale+remoto uniti: verde-acqua, con il nome remoto nel testo */
+        st->id = 2;
         st->fr = 24; st->fg = 58; st->fb = 62;
         st->br = 112; st->bg = 192; st->bb = 204;
         st->tr = 228; st->tg = 246; st->tb = 250;
         st->border_w = 1.4f;
     } else if (a->has_remote) {
         /* branch remoto: blu-violetto attenuato */
+        st->id = 1;
         st->fr = 34; st->fg = 40; st->fb = 76;
         st->br = 126; st->bg = 150; st->bb = 228;
         st->tr = 218; st->tg = 228; st->tb = 255;
         st->border_w = 1.2f;
     } else {
         /* branch locale: verde, come i rami di TortoiseSVN */
+        st->id = 0;
         st->fr = 24; st->fg = 60; st->fb = 46;
         st->br = 86; st->bg = 200; st->bb = 140;
         st->tr = 226; st->tg = 248; st->tb = 234;
@@ -383,12 +404,106 @@ static void anchor_style(const RenderAnchor *a, LabelStyle *st)
     }
 }
 
+static void label_cache_clear(App *app)
+{
+    if (!app)
+        return;
+    for (size_t i = 0; i < app->ltex_count; i++) {
+        free(app->ltex[i].key);
+        if (app->ltex[i].tex)
+            SDL_DestroyTexture(app->ltex[i].tex);
+    }
+    free(app->ltex);
+    app->ltex = NULL;
+    app->ltex_count = 0;
+    app->ltex_cap = 0;
+    app->ltex_tick = 0;
+}
+
+static uint8_t anchor_style_id(const LabelStyle *st)
+{
+    return (uint8_t)st->id;
+}
+
+static SDL_Texture *label_cache_get(App *app, SDL_Renderer *ren,
+                                    TTF_Font *font, const RenderAnchor *a,
+                                    const LabelStyle *st, int qpt, int *out_w,
+                                    int *out_h)
+{
+    size_t need = strlen(a->text) + 48;
+    char *key = xmalloc(need);
+    snprintf(key, need, "%u|%d|%s", (unsigned)anchor_style_id(st), qpt,
+             a->text);
+    for (size_t i = 0; i < app->ltex_count; i++) {
+        if (strcmp(app->ltex[i].key, key) == 0) {
+            free(key);
+            app->ltex[i].used = ++app->ltex_tick;
+            if (out_w)
+                *out_w = app->ltex[i].w;
+            if (out_h)
+                *out_h = app->ltex[i].h;
+            return app->ltex[i].tex;
+        }
+    }
+
+    TTF_SetFontStyle(font, st->bold ? TTF_STYLE_BOLD : TTF_STYLE_NORMAL);
+    TTF_SetFontSize(font, (float)qpt / 4.0f);
+    SDL_Color fg = { st->tr, st->tg, st->tb, 255 };
+    SDL_Surface *s = TTF_RenderText_Blended(font, a->text, 0, fg);
+    if (!s) {
+        free(key);
+        return NULL;
+    }
+    SDL_Texture *tex = SDL_CreateTextureFromSurface(ren, s);
+    int sw = s->w, sh = s->h;
+    SDL_DestroySurface(s);
+    if (!tex) {
+        free(key);
+        return NULL;
+    }
+
+    if (app->ltex_count == app->ltex_cap) {
+        if (app->ltex_cap == 0) {
+            app->ltex_cap = 32;
+            app->ltex = xmalloc(app->ltex_cap * sizeof(LabelTex));
+        } else if (app->ltex_count >= 128) {
+            /* la voce meno recente lascia il posto alla nuova */
+            size_t victim = 0;
+            for (size_t i = 1; i < app->ltex_count; i++)
+                if (app->ltex[i].used < app->ltex[victim].used)
+                    victim = i;
+            free(app->ltex[victim].key);
+            if (app->ltex[victim].tex)
+                SDL_DestroyTexture(app->ltex[victim].tex);
+            if (victim != app->ltex_count - 1)
+                app->ltex[victim] = app->ltex[app->ltex_count - 1];
+            app->ltex_count--;
+        } else {
+            app->ltex_cap *= 2;
+            app->ltex = xrealloc(app->ltex,
+                                 app->ltex_cap * sizeof(LabelTex));
+        }
+    }
+    LabelTex *e = &app->ltex[app->ltex_count++];
+    e->key = key;
+    e->tex = tex;
+    e->w = sw;
+    e->h = sh;
+    e->used = ++app->ltex_tick;
+    if (out_w)
+        *out_w = sw;
+    if (out_h)
+        *out_h = sh;
+    return tex;
+}
+
 /* Disegna un'etichetta come nodo grafico rettangolare con bordo arrotondato.
  * Il rettangolo viene dalla stessa geometria usata da render_label_at(), cosi'
  * disegno e hit-test coincidono. Il testo, reso alla dimensione dello zoom,
  * viene adattato allo spazio riservato dalla misura del font. */
-static void draw_anchor(SDL_Renderer *ren, TTF_Font *font, const View *v,
-                        const RenderAnchor *a, float label_pt, Uint8 alpha)
+static void draw_anchor(SDL_Renderer *ren, TTF_Font *font, App *app,
+                        const View *v, const RenderAnchor *a, float label_pt,
+                        Uint8 alpha)
 {
     double rx0, ry0, rx1, ry1;
     render_label_rect(a, &rx0, &ry0, &rx1, &ry1);
@@ -422,33 +537,32 @@ static void draw_anchor(SDL_Renderer *ren, TTF_Font *font, const View *v,
                         lh - 2.0f * bw, ir);
     }
 
-    if (!font)
+    if (!font || !app)
         return;
-    TTF_SetFontStyle(font, st.bold ? TTF_STYLE_BOLD : TTF_STYLE_NORMAL);
-    TTF_SetFontSize(font, label_pt);
-    SDL_Color fg = { st.tr, st.tg, st.tb, alpha };
-    SDL_Surface *s = TTF_RenderText_Blended(font, a->text, 0, fg);
-    if (!s)
-        return;
-    SDL_Texture *t = SDL_CreateTextureFromSurface(ren, s);
+    int qpt = (int)(label_pt * 4.0f + 0.5f);
+    if (qpt < 1)
+        qpt = 1;
+    int sw = 0, sh = 0;
+    SDL_Texture *t = label_cache_get(app, ren, font, a, &st, qpt, &sw, &sh);
     if (t) {
         float pad = LABEL_PAD * (float)v->zoom;
         float avail_w = lw - 2.0f * pad;
         float avail_h = lh - 2.0f * pad;
-        if (avail_w > 0.0f && avail_h > 0.0f && s->w > 0 && s->h > 0) {
+        if (avail_w > 0.0f && avail_h > 0.0f && sw > 0 && sh > 0) {
             /* adatta la texture allo spazio riservato mantenendone le
              * proporzioni (nessuna deformazione da arrotondamenti del font) */
-            float scale = fminf(avail_w / (float)s->w,
-                                avail_h / (float)s->h);
-            float dw = (float)s->w * scale;
-            float dh = (float)s->h * scale;
+            float scale = fminf(avail_w / (float)sw, avail_h / (float)sh);
+            float dw = (float)sw * scale;
+            float dh = (float)sh * scale;
             SDL_FRect dst = { lx + pad + (avail_w - dw) / 2.0f,
                               ly + pad + (avail_h - dh) / 2.0f, dw, dh };
+            SDL_SetTextureAlphaMod(t, alpha);
             SDL_RenderTexture(ren, t, NULL, &dst);
+            SDL_SetTextureAlphaMod(t, 255);
         }
-        SDL_DestroyTexture(t);
     }
-    SDL_DestroySurface(s);
+    if (font)
+        TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
 }
 
 /* Sostituisce la larghezza nominale delle etichette con quella misurata dal
@@ -1586,7 +1700,7 @@ static void draw_frame(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
             if (app->sel_active && app->sel_is_branch &&
                 !render_anchor_has_branch(a, app->sel_branch))
                 alpha = 70;
-            draw_anchor(ren, font, v, a, label_pt, alpha);
+            draw_anchor(ren, font, app, v, a, label_pt, alpha);
         }
         TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
     }
@@ -1973,6 +2087,7 @@ int main(int argc, char **argv)
     }
 
 cleanup:
+    label_cache_clear(&app);
     if (model_ok)
         model_free(&m);
     free(app.repo_owned);
