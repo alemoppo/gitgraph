@@ -1,12 +1,13 @@
 # gitgraph - eseguibile precompilato (Windows x64)
 
-Questa cartella contiene `gitgraph.exe` (GUI, fase 6) e le DLL necessarie:
+Questa cartella contiene `gitgraph.exe` (GUI) e le DLL necessarie:
 SDL3, SDL3_ttf e le dipendenze transitive (FreeType, HarfBuzz, GLib, ...).
-Build MSYS2 UCRT64, gcc, Release, commit `b388878` del 2026-10-20.
+Build Release con GCC e MSYS2 MINGW64, dagli stessi sorgenti versionati
+insieme all'eseguibile.
 
 ## Requisiti
 
-- Windows 10/11 a 64 bit (il runtime UCRT fa parte del sistema).
+- Windows 10/11 a 64 bit.
 - **Git nel PATH**: l'applicazione legge la storia tramite `git`; Git non e'
   incluso in questa cartella.
 - Un font di sistema (Segoe UI va bene); senza font il grafo si vede ma le

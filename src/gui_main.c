@@ -12,13 +12,15 @@
  *   --help            questo aiuto
  *
  * Il disegno vero e proprio e' qui; la geometria della scena (corsie, righe,
- * archi, ancore delle etichette) e la ricerca sotto il puntatore sono in
- * render.c, senza SDL. Questa fase non scrive sul repository: legge e disegna.
+ * archi, blocchi dei branch, ancore dei tag) e la ricerca sotto il puntatore
+ * sono in render.c, senza SDL. Questa fase non scrive sul repository: legge e
+ * disegna.
  *
- * Comandi: click sinistro su un commit o su un'etichetta per selezionare,
- * click nel vuoto per deselezionare, C per copiare l'hash completo, Tab per
- * il pannello dei dettagli, Esc per deselezionare (poi uscire); frecce per
- * scorrere, PagSu/PagGiu di una schermata, Home/Fine, "+"/"-" per lo zoom, "0"
+ * Comandi: click sinistro su un commit, su un blocco branch o su un'etichetta
+ * tag per selezionare, click nel vuoto per deselezionare, C per copiare
+ * l'hash completo, Tab per il pannello dei dettagli, Esc per deselezionare
+ * (poi uscire); frecce per scorrere, PagSu/PagGiu di una schermata, Home/Fine,
+ * "+"/"-" per lo zoom, "0"
  * per tornare all'inizio; rotella del mouse per scorrere, Ctrl+rotella per lo
  * zoom, trascinamento col tasto sinistro per spostare la vista.
  * La toolbar in alto offre ricerca (hash, branch o tag), zoom, aggiorna,
@@ -46,11 +48,11 @@
 #include <string.h>
 
 /* Passo base in pixel di una corsia e di una riga, a zoom 1. */
-#define LANE_W 22.0f
-#define ROW_H 24.0f
-#define MARGIN_X 28.0f
-#define MARGIN_Y 28.0f
-#define DOT_R 5.0f
+#define LANE_W 200.0f
+#define ROW_H ((float)RENDER_ROW_PX)
+#define COMMIT_W 134.0f
+#define COMMIT_H ((float)RENDER_CARD_HEIGHT_PX)
+#define LABEL_MAX_W COMMIT_W
 #define LABEL_PT 13.0f
 #define LABEL_PAD 3.0f
 #define PANEL_PT 12.0f
@@ -162,10 +164,17 @@ static void app_clear_selection(App *app);
 static void app_clear_search_hits(App *app);
 static void app_resize(Model *m, App *app);
 static void app_focus_commit(Model *m, App *app, size_t commit);
+static void app_focus_point(Model *m, App *app, double x, double y);
+static void app_focus_rect(Model *m, App *app, double x0, double y0,
+                           double x1, double y1);
 static void app_select_commit(Model *m, App *app, size_t commit);
 static void app_select_branch(Model *m, App *app, size_t branch);
 static bool app_apply_search(Model *m, App *app, const char *query, char *err,
                              size_t err_size);
+static size_t utf8_char_len(const char *s, size_t remaining);
+static float measure_text(TTF_Font *font, const char *s, size_t len);
+static size_t fit_text_prefix(TTF_Font *font, const char *text, size_t len,
+                              float max_w);
 
 static const char *const g_font_candidates[] = {
     "C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf",
@@ -201,14 +210,32 @@ static void print_help(void)
            "         Loc, Azz; risultati cliccabili nel pannello\n");
 }
 
+static double view_margin_x(const View *v)
+{
+    /* Il margine copre tutto il semiriquadro di una card centrata sulla corsia
+     * (fino a LABEL_MAX_W): cosi' commit e blocchi-branch sulla prima e
+     * sull'ultima corsia non vengono tagliati ai bordi della vista. */
+    double half_w = fmax(COMMIT_W, LABEL_MAX_W) / 2.0;
+    return fmin(12.0 + half_w * v->zoom, v->width / 2.0);
+}
+
+static double view_margin_y(const View *v)
+{
+    /* Mantiene il margine del grafo anche con i tag piu' bassi. */
+    double top_space = (RENDER_CARD_H / 2.0 - RENDER_TAG_DY) * ROW_H;
+    double room = fmax(v->height - COMMIT_H / 2.0 * v->zoom, v->height / 2.0);
+    return fmin(8.0 + top_space * v->zoom, room);
+}
+
 static float px(const View *v, double x)
 {
-    return (float)((x - v->off_x) * LANE_W * v->zoom + MARGIN_X);
+    return (float)((x - v->off_x) * LANE_W * v->zoom + view_margin_x(v));
 }
 
 static float py(const View *v, double y)
 {
-    return (float)((y - v->off_y) * ROW_H * v->zoom + MARGIN_Y + TOOLBAR_H);
+    return (float)((y - v->off_y) * ROW_H * v->zoom + view_margin_y(v) +
+                   TOOLBAR_H);
 }
 
 #define LABEL_MIN_ZOOM 0.5f
@@ -217,13 +244,14 @@ static float py(const View *v, double y)
  * Unica definizione usata da clamp, focus, culling e hit-test. */
 static double view_span_x(const View *v)
 {
-    double s = (v->width - 2 * MARGIN_X) / (LANE_W * v->zoom);
+    double s = (v->width - 2 * view_margin_x(v)) / (LANE_W * v->zoom);
     return s > 0.0 ? s : 0.0;
 }
 
 static double view_span_y(const View *v)
 {
-    double s = (v->height - 2 * MARGIN_Y) / (ROW_H * v->zoom);
+    double s = (v->height - view_margin_y(v) - 8.0 -
+                COMMIT_H / 2.0 * v->zoom) / (ROW_H * v->zoom);
     return s > 0.0 ? s : 0.0;
 }
 
@@ -251,19 +279,6 @@ static void view_clamp(View *v, double extent_x, double extent_y)
         v->off_y = max_y;
 }
 
-static void fill_circle(SDL_Renderer *ren, float cx, float cy, float r)
-{
-    int ri = (int)(r + 0.5f);
-    for (int dy = -ri; dy <= ri; dy++) {
-        float d2 = r * r - (float)(dy * dy);
-        if (d2 < 0)
-            continue;
-        float dx = sqrtf(d2);
-        SDL_FRect span = { cx - dx, cy + (float)dy, 2 * dx, 1.0f };
-        SDL_RenderFillRect(ren, &span);
-    }
-}
-
 /* Rettangolo con angoli arrotondati, riempito per righe orizzontali (il
  * renderer software non ha primitive arrotondate). */
 static void fill_round_rect(SDL_Renderer *ren, float x, float y, float w,
@@ -284,7 +299,8 @@ static void fill_round_rect(SDL_Renderer *ren, float x, float y, float w,
     }
     int rows = (int)ceilf(h);
     for (int iy = 0; iy < rows; iy++) {
-        float py0 = (float)iy + 0.5f;
+        float row_h = fminf(1.0f, h - (float)iy);
+        float py0 = (float)iy + row_h / 2.0f;
         float inset = 0.0f;
         if (py0 < rad) {
             float d = rad - py0;
@@ -298,7 +314,7 @@ static void fill_round_rect(SDL_Renderer *ren, float x, float y, float w,
         float span = w - 2.0f * inset;
         if (span <= 0.0f)
             continue;
-        SDL_FRect row = { x + inset, y + (float)iy, span, 1.0f };
+        SDL_FRect row = { x + inset, y + (float)iy, span, row_h };
         SDL_RenderFillRect(ren, &row);
     }
 }
@@ -373,8 +389,10 @@ static void draw_text(SDL_Renderer *ren, TTF_Font *font, float x, float y,
     SDL_DestroySurface(s);
 }
 
-/* Stile semantico di un'etichetta: colore legato al significato del riferimento
- * (branch locale, remoto, misto, HEAD, tag), non alla corsia. */
+/* Stile delle etichette: i tag sono gialli. I blocchi dei branch sono verdi,
+ * come i riferimenti di TortoiseSVN; HEAD si distingue con il testo in
+ * grassetto e il riquadro corallo del commit. `id` separa le voci della cache
+ * delle texture. */
 typedef struct {
     int id;            /* identificatore dello stile per la cache texture */
     Uint8 fr, fg, fb; /* riempimento */
@@ -384,46 +402,17 @@ typedef struct {
     bool bold;
 } LabelStyle;
 
-static void anchor_style(const RenderAnchor *a, LabelStyle *st)
+static void anchor_style(LabelStyle *st)
 {
-    memset(st, 0, sizeof *st);
-    if (a->kind == RENDER_LABEL_TAG) {
-        /* tag: giallo/ocra, come la nota di TortoiseSVN */
-        st->id = 4;
-        st->fr = 54; st->fg = 47; st->fb = 18;
-        st->br = 224; st->bg = 192; st->bb = 72;
-        st->tr = 252; st->tg = 238; st->tb = 170;
-        st->border_w = 1.4f;
-    } else if (a->is_head) {
-        /* HEAD: rosso corallo, bordo piu' spesso e testo in grassetto */
-        st->id = 3;
-        st->fr = 84; st->fg = 34; st->fb = 42;
-        st->br = 245; st->bg = 124; st->bb = 132;
-        st->tr = 255; st->tg = 236; st->tb = 238;
-        st->border_w = 2.1f;
-        st->bold = true;
-    } else if (a->has_local && a->has_remote) {
-        /* locale+remoto uniti: verde-acqua, con il nome remoto nel testo */
-        st->id = 2;
-        st->fr = 24; st->fg = 58; st->fb = 62;
-        st->br = 112; st->bg = 192; st->bb = 204;
-        st->tr = 228; st->tg = 246; st->tb = 250;
-        st->border_w = 1.4f;
-    } else if (a->has_remote) {
-        /* branch remoto: blu-violetto attenuato */
-        st->id = 1;
-        st->fr = 34; st->fg = 40; st->fb = 76;
-        st->br = 126; st->bg = 150; st->bb = 228;
-        st->tr = 218; st->tg = 228; st->tb = 255;
-        st->border_w = 1.2f;
-    } else {
-        /* branch locale: verde, come i rami di TortoiseSVN */
-        st->id = 0;
-        st->fr = 24; st->fg = 60; st->fb = 46;
-        st->br = 86; st->bg = 200; st->bb = 140;
-        st->tr = 226; st->tg = 248; st->tb = 234;
-        st->border_w = 1.4f;
-    }
+    *st = (LabelStyle){ 4, 255, 246, 184, 155, 125, 48, 77, 56, 20, 1, false };
+}
+
+static void block_style(const RenderBranchBlock *b, LabelStyle *st)
+{
+    if (b->is_head)
+        *st = (LabelStyle){ 3, 224, 246, 222, 83, 135, 85, 29, 79, 45, 1, true };
+    else
+        *st = (LabelStyle){ 0, 224, 246, 222, 83, 135, 85, 29, 79, 45, 1, false };
 }
 
 static void label_cache_clear(App *app)
@@ -448,14 +437,14 @@ static uint8_t anchor_style_id(const LabelStyle *st)
 }
 
 static SDL_Texture *label_cache_get(App *app, SDL_Renderer *ren,
-                                    TTF_Font *font, const RenderAnchor *a,
+                                    TTF_Font *font, const char *text,
                                     const LabelStyle *st, int qpt, int *out_w,
                                     int *out_h)
 {
-    size_t need = strlen(a->text) + 48;
+    size_t need = strlen(text) + 48;
     char *key = xmalloc(need);
     snprintf(key, need, "%u|%d|%s", (unsigned)anchor_style_id(st), qpt,
-             a->text);
+              text);
     for (size_t i = 0; i < app->ltex_count; i++) {
         if (strcmp(app->ltex[i].key, key) == 0) {
             free(key);
@@ -471,7 +460,7 @@ static SDL_Texture *label_cache_get(App *app, SDL_Renderer *ren,
     TTF_SetFontStyle(font, st->bold ? TTF_STYLE_BOLD : TTF_STYLE_NORMAL);
     TTF_SetFontSize(font, (float)qpt / 4.0f);
     SDL_Color fg = { st->tr, st->tg, st->tb, 255 };
-    SDL_Surface *s = TTF_RenderText_Blended(font, a->text, 0, fg);
+    SDL_Surface *s = TTF_RenderText_Blended(font, text, 0, fg);
     if (!s) {
         free(key);
         return NULL;
@@ -519,10 +508,25 @@ static SDL_Texture *label_cache_get(App *app, SDL_Renderer *ren,
     return tex;
 }
 
-/* Disegna un'etichetta come nodo grafico rettangolare con bordo arrotondato.
- * Il rettangolo viene dalla stessa geometria usata da render_label_at(), cosi'
- * disegno e hit-test coincidono. Il testo, reso alla dimensione dello zoom,
- * viene adattato allo spazio riservato dalla misura del font. */
+static void draw_graph_text(SDL_Renderer *ren, TTF_Font *font, App *app,
+                            const char *text, const LabelStyle *style,
+                            SDL_FRect area, float pt, Uint8 alpha)
+{
+    int qpt = (int)(pt * 4.0f + 0.5f);
+    int sw = 0, sh = 0;
+    SDL_Texture *tex = label_cache_get(app, ren, font, text, style, qpt, &sw, &sh);
+    if (!tex || sw <= 0 || sh <= 0 || area.w <= 0 || area.h <= 0)
+        return;
+    float scale = fminf(1.0f, fminf(area.w / (float)sw, area.h / (float)sh));
+    float w = (float)sw * scale, h = (float)sh * scale;
+    SDL_FRect dst = { area.x + (area.w - w) / 2.0f,
+                      area.y + (area.h - h) / 2.0f, w, h };
+    SDL_SetTextureAlphaMod(tex, alpha);
+    SDL_RenderTexture(ren, tex, NULL, &dst);
+    SDL_SetTextureAlphaMod(tex, 255);
+}
+
+/* La stessa geometria e' usata per disegno e hit-test. */
 static void draw_anchor(SDL_Renderer *ren, TTF_Font *font, App *app,
                         const View *v, const RenderAnchor *a, float label_pt,
                         Uint8 alpha)
@@ -537,80 +541,116 @@ static void draw_anchor(SDL_Renderer *ren, TTF_Font *font, App *app,
         return;
 
     LabelStyle st;
-    anchor_style(a, &st);
-    float rad = fminf(lh * 0.30f, 7.0f * (float)v->zoom);
-    if (rad > lw / 2.0f)
-        rad = lw / 2.0f;
-    if (rad > lh / 2.0f)
-        rad = lh / 2.0f;
-    float bw = st.border_w * (float)v->zoom;
-    if (bw < 1.0f)
-        bw = 1.0f;
+    anchor_style(&st);
+    float zoom = (float)v->zoom;
+    float rad = 4.0f * zoom;
+    float bw = fmaxf(1.0f, st.border_w * zoom);
+    float cy = py(v, a->p.y);
+    float edge_y = cy - COMMIT_H / 4.0f * zoom;
+    float edge_x = px(v, a->p.x) + COMMIT_W / 2.0f * zoom;
+    float label_y = ly + lh / 2.0f;
+    float elbow_x = (edge_x + lx) / 2.0f;
+    SDL_SetRenderDrawColor(ren, st.br, st.bg, st.bb, alpha);
+    SDL_RenderLine(ren, edge_x, edge_y, elbow_x, edge_y);
+    SDL_RenderLine(ren, elbow_x, edge_y, elbow_x, label_y);
+    SDL_RenderLine(ren, elbow_x, label_y, lx, label_y);
+
+    fill_round_rect(ren, lx, ly, lw, lh, rad);
+    if (lw > 2.0f * bw && lh > 2.0f * bw) {
+        SDL_SetRenderDrawColor(ren, st.fr, st.fg, st.fb,
+                               alpha);
+        fill_round_rect(ren, lx + bw, ly + bw, lw - 2.0f * bw,
+                        lh - 2.0f * bw, rad - bw);
+    }
+    float pad = LABEL_PAD * zoom;
+    SDL_FRect text_area = { lx + pad, ly + bw, lw - 2.0f * pad, lh - 2.0f * bw };
+    const char *shown = a->display_text ? a->display_text : a->text;
+    draw_graph_text(ren, font, app, shown, &st, text_area, label_pt, alpha);
+}
+
+/* Riquadro-commit verde del branch, in una riga propria sotto il primo
+ * commit, collegato al commit da un tratto verticale. */
+static void draw_branch_block(SDL_Renderer *ren, TTF_Font *font, App *app,
+                              const View *v, const RenderBranchBlock *b,
+                              float label_pt, Uint8 alpha)
+{
+    double rx0, ry0, rx1, ry1;
+    render_block_rect(b, &rx0, &ry0, &rx1, &ry1);
+    float lx = px(v, rx0);
+    float ly = py(v, ry0);
+    float lw = (float)((rx1 - rx0) * LANE_W * v->zoom);
+    float lh = (float)((ry1 - ry0) * ROW_H * v->zoom);
+    if (lw < 1.0f || lh < 1.0f)
+        return;
+
+    LabelStyle st;
+    block_style(b, &st);
+    float zoom = (float)v->zoom;
+    float rad = 4.0f * zoom;
+    float bw = fmaxf(1.0f, st.border_w * zoom);
+    float cx = px(v, b->p.x);
+    float commit_y = py(v, (double)b->row);
+    float from_y = commit_y + COMMIT_H / 2.0f * zoom;
+    if (ly > from_y) {
+        SDL_SetRenderDrawColor(ren, st.br, st.bg, st.bb, alpha);
+        SDL_RenderLine(ren, cx, from_y, cx, ly);
+    }
 
     SDL_SetRenderDrawColor(ren, st.br, st.bg, st.bb, alpha);
     fill_round_rect(ren, lx, ly, lw, lh, rad);
-    float ir = rad - bw;
-    if (ir < 0.0f)
-        ir = 0.0f;
     if (lw > 2.0f * bw && lh > 2.0f * bw) {
-        SDL_SetRenderDrawColor(ren, st.fr, st.fg, st.fb,
-                               (Uint8)((unsigned)alpha * 236 / 255));
+        SDL_SetRenderDrawColor(ren, st.fr, st.fg, st.fb, alpha);
         fill_round_rect(ren, lx + bw, ly + bw, lw - 2.0f * bw,
-                        lh - 2.0f * bw, ir);
+                        lh - 2.0f * bw, rad - bw);
     }
-
-    if (!font || !app)
-        return;
-    int qpt = (int)(label_pt * 4.0f + 0.5f);
-    if (qpt < 1)
-        qpt = 1;
-    int sw = 0, sh = 0;
-    SDL_Texture *t = label_cache_get(app, ren, font, a, &st, qpt, &sw, &sh);
-    if (t) {
-        float pad = LABEL_PAD * (float)v->zoom;
-        float avail_w = lw - 2.0f * pad;
-        float avail_h = lh - 2.0f * pad;
-        if (avail_w > 0.0f && avail_h > 0.0f && sw > 0 && sh > 0) {
-            /* adatta la texture allo spazio riservato mantenendone le
-             * proporzioni (nessuna deformazione da arrotondamenti del font) */
-            float scale = fminf(avail_w / (float)sw, avail_h / (float)sh);
-            float dw = (float)sw * scale;
-            float dh = (float)sh * scale;
-            SDL_FRect dst = { lx + pad + (avail_w - dw) / 2.0f,
-                              ly + pad + (avail_h - dh) / 2.0f, dw, dh };
-            SDL_SetTextureAlphaMod(t, alpha);
-            SDL_RenderTexture(ren, t, NULL, &dst);
-            SDL_SetTextureAlphaMod(t, 255);
-        }
+    if (font && v->zoom >= LABEL_MIN_ZOOM) {
+        float pad = LABEL_PAD * zoom;
+        SDL_FRect text_area = { lx + pad, ly + bw, lw - 2.0f * pad,
+                                lh - 2.0f * bw };
+        const char *shown = b->display_text ? b->display_text : b->text;
+        draw_graph_text(ren, font, app, shown, &st, text_area, label_pt, alpha);
     }
-    if (font)
-        TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
 }
 
-/* Sostituisce la larghezza nominale delle etichette con quella misurata dal
- * font (anche in grassetto per HEAD) e ricalcola gli slot, cosi' lo spazio
- * riservato e l'assenza di sovrapposizioni si basano sul testo reale. La
- * misura e' a zoom 1 e in unita' di scena non dipende dallo zoom; il padding
- * viene anch'esso scalato dal disegnatore, quindi il rettangolo del hit-test
- * resta coerente. Il hit-test stesso resta in render.c, senza SDL. */
-static void update_label_widths(Render *sc, TTF_Font *font)
+/* Accorcia solo il testo grafico in display_text: `text` resta completo per
+ * modello, dettagli e ricerche, e la funzione e' idempotente (ricalcola
+ * display_text da text a ogni chiamata). Il testo che non sta nella larghezza
+ * comune delle card viene abbreviato con "...". Il testo dei blocchi branch ha
+ * il rappresentante per primo, cosi' l'abbreviazione non lo nasconde. */
+static void prepare_graph_text(TTF_Font *font, const char *text, bool bold,
+                               char **display_text)
+{
+    TTF_SetFontStyle(font, bold ? TTF_STYLE_BOLD : TTF_STYLE_NORMAL);
+    size_t len = strlen(text);
+    float max_w = LABEL_MAX_W - 2.0f * LABEL_PAD;
+    float tw = measure_text(font, text, len);
+    free(*display_text);
+    *display_text = NULL;
+    if (tw > max_w) {
+        size_t prefix = fit_text_prefix(font, text, len,
+                                        max_w - measure_text(font, "...", 3));
+        char *shortened = xmalloc(prefix + 4);
+        memcpy(shortened, text, prefix);
+        memcpy(shortened + prefix, "...", 4);
+        *display_text = shortened;
+    }
+}
+
+static void prepare_graph_labels(Render *sc, TTF_Font *font)
 {
     if (!font)
         return;
     TTF_SetFontSize(font, LABEL_PT);
     for (size_t i = 0; i < sc->anchor_count; i++) {
         RenderAnchor *a = &sc->anchors[i];
-        bool bold = a->kind == RENDER_LABEL_BRANCH && a->is_head;
-        TTF_SetFontStyle(font, bold ? TTF_STYLE_BOLD : TTF_STYLE_NORMAL);
-        int tw = 0, th = 0;
-        if (TTF_GetStringSize(font, a->text, strlen(a->text), &tw, &th) &&
-            tw > 0) {
-            a->w = ((double)tw + 2.0 * LABEL_PAD) / (double)LANE_W;
-            a->h = ((double)th + 2.0 * LABEL_PAD) / (double)ROW_H;
-        }
+        prepare_graph_text(font, a->text, false, &a->display_text);
+    }
+    for (size_t i = 0; i < sc->block_count; i++) {
+        RenderBranchBlock *b = &sc->blocks[i];
+        prepare_graph_text(font, b->text, b->is_head, &b->display_text);
     }
     TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
-    render_relayout_labels(sc);
+    render_place_row_labels(sc);
 }
 
 /* ---------------------------------------------------------------------------
@@ -877,7 +917,7 @@ static bool app_open_repo(Model *m, App *app, SDL_Window *win, TTF_Font *font,
     if (app->search_focus && win)
         SDL_StopTextInput(win);
     app->search_focus = false;
-    update_label_widths(&m->sc, font);
+    prepare_graph_labels(&m->sc, font);
     app_resize(m, app);
     app->notice[0] = '\0';
     return true;
@@ -962,22 +1002,61 @@ static void app_clear_search_hits(App *app)
     app->search_hit_pos = 0;
 }
 
-/* Riporta l'area del grafo alla larghezza della finestra (il pannello, se
- * acceso, toglie PANEL_W) e corregge lo scorrimento. */
+/* Nelle finestre strette il pannello lascia comunque spazio al grafo. */
 static void app_resize(Model *m, App *app)
 {
-    app->view.width = app->win_w - (app->panel_on ? PANEL_W : 0);
-    if (app->view.width < 100)
-        app->view.width = 100;
+    app->view.width = app->win_w;
+    if (app->panel_on) {
+        int graph_min = app->win_w / 2 < 160 ? app->win_w / 2 : 160;
+        app->view.width = app->win_w - PANEL_W;
+        if (app->view.width < graph_min)
+            app->view.width = graph_min;
+    }
     app->view.height = app->win_h - TOOLBAR_H - STATUS_H;
     if (app->view.height < 1)
         app->view.height = 1;
     view_clamp(&app->view, m->sc.extent_x, m->sc.extent_y);
 }
 
+/* Porta un rettangolo di scena nell'area visibile, senza spostare la vista se
+ * e' gia' tutto visibile. Un rettangolo piu' ampio dell'area utile viene
+ * centrato. La scena filtrata usa le coordinate compatte correnti, quindi
+ * questo funziona anche dopo un filtro. */
+static void app_focus_rect(Model *m, App *app, double x0, double y0,
+                           double x1, double y1)
+{
+    View *v = &app->view;
+    double span_x = view_span_x(v);
+    double span_y = view_span_y(v);
+    double left = v->off_x;
+    double top = v->off_y;
+    double right = left + span_x;
+    double bottom = top + span_y;
+    if (x1 - x0 >= span_x)
+        v->off_x = (x0 + x1) / 2.0 - span_x / 2.0;
+    else if (x0 < left)
+        v->off_x = x0;
+    else if (x1 > right)
+        v->off_x = x1 - span_x;
+    if (y1 - y0 >= span_y)
+        v->off_y = (y0 + y1) / 2.0 - span_y / 2.0;
+    else if (y0 < top)
+        v->off_y = y0;
+    else if (y1 > bottom)
+        v->off_y = y1 - span_y;
+    view_clamp(v, m->sc.extent_x, m->sc.extent_y);
+}
+
+/* Porta un punto di scena nell'area visibile, senza spostare la vista se e'
+ * gia' visibile. La scena filtrata usa le coordinate compatte correnti,
+ * quindi questo funziona anche dopo un filtro. */
+static void app_focus_point(Model *m, App *app, double x, double y)
+{
+    app_focus_rect(m, app, x, y, x, y);
+}
+
 /* Porta un commit selezionato nell'area visibile, senza spostare la vista se
- * il nodo e' gia' visibile. La scena filtrata usa le coordinate compatte
- * correnti, quindi questo funziona anche dopo un filtro. */
+ * il nodo e' gia' visibile. */
 static void app_focus_commit(Model *m, App *app, size_t commit)
 {
     if (commit >= m->data.commit_count)
@@ -991,20 +1070,7 @@ static void app_focus_commit(Model *m, App *app, size_t commit)
     }
     if (!dot)
         return;
-
-    double left = app->view.off_x;
-    double top = app->view.off_y;
-    double right = left + view_span_x(&app->view);
-    double bottom = top + view_span_y(&app->view);
-    if ((double)dot->p.x < left)
-        app->view.off_x = dot->p.x;
-    else if ((double)dot->p.x > right)
-        app->view.off_x = dot->p.x - (right - left);
-    if ((double)dot->p.y < top)
-        app->view.off_y = dot->p.y;
-    else if ((double)dot->p.y > bottom)
-        app->view.off_y = dot->p.y - (bottom - top);
-    view_clamp(&app->view, m->sc.extent_x, m->sc.extent_y);
+    app_focus_point(m, app, (double)dot->p.x, (double)dot->p.y);
 }
 
 /* Ricostruisce la scena col filtro corrente. I filtri sono maschere di commit
@@ -1036,7 +1102,7 @@ static void scene_rebuild(Model *m, App *app)
     } else {
         render_build(&m->sc, &m->data, &m->hist, &m->lay, NULL);
     }
-    update_label_widths(&m->sc, app->font);
+    prepare_graph_labels(&m->sc, app->font);
     app_resize(m, app);
 }
 
@@ -1147,6 +1213,18 @@ static void app_select_branch(Model *m, App *app, size_t branch)
     app->sel_branch = branch;
     app->panel_on = true;
     app_resize(m, app);
+    /* La selezione di un branch si porta sul suo blocco-commit (la riga
+     * sotto il primo commit del ramo); se il filtro lo nasconde ripiega sulla
+     * punta. */
+    for (size_t i = 0; i < m->sc.block_count; i++) {
+        const RenderBranchBlock *b = &m->sc.blocks[i];
+        if (!render_block_has_branch(b, branch))
+            continue;
+        double x0, y0, x1, y1;
+        render_block_rect(b, &x0, &y0, &x1, &y1);
+        app_focus_rect(m, app, x0, y0, x1, y1);
+        return;
+    }
     app_focus_commit(m, app, tip);
 }
 
@@ -1440,6 +1518,19 @@ static void draw_wrapped_line(SDL_Renderer *ren, TTF_Font *font, float x,
     }
 }
 
+static size_t fit_text_prefix(TTF_Font *font, const char *text, size_t len,
+                              float max_w)
+{
+    size_t off = 0;
+    while (off < len) {
+        size_t step = utf8_char_len(text + off, len - off);
+        if (measure_text(font, text, off + step) > max_w)
+            break;
+        off += step;
+    }
+    return off;
+}
+
 /* Disegna text entro max_w pixel, accorciando con "..." senza spezzare
  * sequenze UTF-8. Ritorna la larghezza disegnata. */
 static float draw_text_fit(SDL_Renderer *ren, TTF_Font *font, float x, float y,
@@ -1458,15 +1549,7 @@ static float draw_text_fit(SDL_Renderer *ren, TTF_Font *font, float x, float y,
     float limit = max_w - dots_w;
     if (limit <= 0.0f)
         return 0.0f;
-    size_t off = 0;
-    while (off < len) {
-        size_t step = utf8_char_len(text + off, len - off);
-        if (step == 0)
-            break;
-        if (measure_text(font, text, off + step) > limit)
-            break;
-        off += step;
-    }
+    size_t off = fit_text_prefix(font, text, len, limit);
     float w = 0.0f;
     if (off > 0) {
         draw_text(ren, font, x, y, text, off, fg);
@@ -1598,10 +1681,11 @@ static SearchListLayout search_list_layout(const App *app)
     float sy = content_bottom - section_h;
     if (sy < content_top + 54.0f + 8.0f)
         return sl;
-    float x = (float)(app->win_w - PANEL_W);
+    float x = (float)app->view.width;
+    float panel_w = (float)app->win_w - x;
     sl.active = true;
     sl.x = x + 18.0f;
-    sl.w = (float)PANEL_W - 36.0f;
+    sl.w = panel_w - 36.0f;
     sl.y = sy;
     sl.visible = rows;
     size_t pos = app->search_hit_pos < app->search_hit_count
@@ -1639,11 +1723,12 @@ static void draw_search_list(SDL_Renderer *ren, TTF_Font *font, Model *m,
                              float h, float tx)
 {
     float sep_y = sl.y - 6.0f;
+    float panel_w = (float)app->win_w - x;
     SDL_SetRenderDrawColor(ren, 20, 23, 32, 255);
-    SDL_FRect lbg = { x, sep_y, (float)PANEL_W, y0 + h - sep_y };
+    SDL_FRect lbg = { x, sep_y, panel_w, y0 + h - sep_y };
     SDL_RenderFillRect(ren, &lbg);
     SDL_SetRenderDrawColor(ren, 48, 56, 74, 255);
-    SDL_RenderLine(ren, x, sep_y, x + (float)PANEL_W, sep_y);
+    SDL_RenderLine(ren, x, sep_y, x + panel_w, sep_y);
 
     size_t pos = app->search_hit_pos < app->search_hit_count
                      ? app->search_hit_pos
@@ -1715,7 +1800,8 @@ static void draw_search_list(SDL_Renderer *ren, TTF_Font *font, Model *m,
 
 static void draw_panel(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
 {
-    float x = (float)(app->win_w - PANEL_W);
+    float x = (float)app->view.width;
+    int panel_w = app->win_w - app->view.width;
     float y0 = (float)TOOLBAR_H;
     float h = (float)(app->win_h - TOOLBAR_H - STATUS_H);
     if (h < 1.0f)
@@ -1730,15 +1816,15 @@ static void draw_panel(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
         SDL_RenderFillRect(ren, &sh);
     }
     SDL_SetRenderDrawColor(ren, 23, 26, 35, 255);
-    SDL_FRect bg = { x, y0, (float)PANEL_W, h };
+    SDL_FRect bg = { x, y0, (float)panel_w, h };
     SDL_RenderFillRect(ren, &bg);
     SDL_SetRenderDrawColor(ren, 29, 33, 45, 255);
-    SDL_FRect band = { x, y0, (float)PANEL_W, 42.0f };
+    SDL_FRect band = { x, y0, (float)panel_w, 42.0f };
     if (band.h > h)
         band.h = h;
     SDL_RenderFillRect(ren, &band);
     SDL_SetRenderDrawColor(ren, 56, 64, 84, 255);
-    SDL_RenderLine(ren, x, y0 + 41.5f, x + (float)PANEL_W, y0 + 41.5f);
+    SDL_RenderLine(ren, x, y0 + 41.5f, x + (float)panel_w, y0 + 41.5f);
     SDL_SetRenderDrawColor(ren, 78, 90, 116, 255);
     SDL_RenderLine(ren, x, y0, x, y0 + h);
     SDL_SetRenderDrawColor(ren, 42, 48, 64, 255);
@@ -1764,14 +1850,14 @@ static void draw_panel(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
     }
     if (!text)
         text = xstrdup("nessuna selezione\n\n"
-                       "click su un commit o su\n"
-                       "un'etichetta: dettagli e\n"
-                       "selezione\n\n"
+                       "click su un commit, su un\n"
+                       "blocco branch o su un'etichetta\n"
+                       "tag: dettagli e selezione\n\n"
                        "C: copia l'hash completo\n"
                        "Tab: mostra/nascondi il pannello\n"
                        "Esc: deseleziona, poi esce\n");
 
-    SDL_Rect clip = { (int)x + 1, TOOLBAR_H + 42, PANEL_W - 2,
+    SDL_Rect clip = { (int)x + 1, TOOLBAR_H + 42, panel_w - 2,
                       (int)h - 42 };
     if (clip.h < 0)
         clip.h = 0;
@@ -1779,7 +1865,7 @@ static void draw_panel(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
 
     SearchListLayout sl = search_list_layout(app);
     float tx = x + 18.0f;
-    float content_w = (float)PANEL_W - 36.0f;
+    float content_w = (float)panel_w - 36.0f;
     float col = panel_label_col(font, content_w);
     float panel_bottom = y0 + h - 10.0f;
     float bottom = sl.active ? sl.y - 10.0f : panel_bottom;
@@ -2190,21 +2276,69 @@ static void draw_toolbar(SDL_Renderer *ren, TTF_Font *font, App *app)
     }
 }
 
+static void draw_commit_card(SDL_Renderer *ren, TTF_Font *font, App *app,
+                             const RenderDot *dot, const char *hash, bool hot,
+                             bool dim)
+{
+    const View *v = &app->view;
+    float z = (float)v->zoom;
+    SDL_FRect box = { px(v, dot->p.x) - COMMIT_W * z / 2.0f,
+                      py(v, dot->p.y) - COMMIT_H * z / 2.0f,
+                      COMMIT_W * z, COMMIT_H * z };
+    LabelStyle style = { 5, 235, 239, 244, 132, 145, 161, 41, 52, 68, 1, true };
+    if (dot->head)
+        style = (LabelStyle){ 6, 252, 224, 222, 162, 74, 73, 110, 31, 37, 1, true };
+    else if (dot->merge_target)
+        style = (LabelStyle){ 7, 214, 226, 250, 76, 112, 176, 30, 54, 110, 1, true };
+    else if (dot->anon)
+        style = (LabelStyle){ 8, 241, 242, 245, 176, 182, 192, 111, 120, 134, 1, true };
+
+    if (hot) {
+        SDL_SetRenderDrawColor(ren, 33, 99, 183, 255);
+        fill_round_rect(ren, box.x - 2.0f, box.y - 2.0f, box.w + 4.0f,
+                        box.h + 4.0f, 4.0f * z + 1.0f);
+    }
+    float bw = fmaxf(1.0f, z);
+    SDL_SetRenderDrawColor(ren, style.br, style.bg, style.bb, dim ? 125 : 255);
+    fill_round_rect(ren, box.x, box.y, box.w, box.h, 4.0f * z);
+    SDL_SetRenderDrawColor(ren, style.fr, style.fg, style.fb, dim ? 150 : 255);
+    fill_round_rect(ren, box.x + bw, box.y + bw, box.w - 2.0f * bw,
+                    box.h - 2.0f * bw, 4.0f * z - bw);
+    if (dot->head && dot->merge_target) {
+        /* HEAD e destinazione di merge insieme: il corallo resta per HEAD, un
+         * pallino blu indipendente segnala il merge anche su questo riquadro */
+        SDL_SetRenderDrawColor(ren, 76, 112, 176, dim ? 180 : 255);
+        fill_round_rect(ren, box.x + box.w - 7.0f * z, box.y + 3.0f * z,
+                        4.0f * z, 4.0f * z, 2.0f * z);
+    }
+
+    if (font && z >= LABEL_MIN_ZOOM) {
+        char short_hash[16];
+        gitdata_short_hash(hash, 8, short_hash);
+        SDL_FRect text_area = { box.x + 4.0f * z, box.y + bw,
+                               box.w - 8.0f * z, box.h - 2.0f * bw };
+        draw_graph_text(ren, font, app, short_hash, &style, text_area, LABEL_PT * z,
+                        dim ? 150 : 255);
+    }
+}
+
 static void draw_frame(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
 {
     const View *v = &app->view;
-    SDL_SetRenderDrawColor(ren, 18, 20, 26, 255);
+    SDL_SetRenderDrawColor(ren, 249, 250, 252, 255);
     SDL_RenderClear(ren);
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
 
-    double margin_rows = MARGIN_Y / (ROW_H * v->zoom);
-    double margin_cols = MARGIN_X / (LANE_W * v->zoom);
+    SDL_Rect graph_clip = { 0, TOOLBAR_H, v->width, v->height };
+    SDL_SetRenderClipRect(ren, &graph_clip);
+    double margin_rows = view_margin_y(v) / (ROW_H * v->zoom);
+    double margin_cols = view_margin_x(v) / (LANE_W * v->zoom);
     double r0 = v->off_y - margin_rows - 1.0;
-    double r1 = r0 + view_span_y(v) + 2.0 * margin_rows + 2.0;
+    double r1 = r0 + v->height / (ROW_H * v->zoom) + 2.0;
     double c0 = v->off_x - margin_cols - 1.0;
     double c1 = c0 + view_span_x(v) + 2.0 * margin_cols + 2.0;
 
-    /* archi: sotto i punti, cosi' i nodi restano leggibili */
+    /* Gli archi passano sotto i riquadri. */
     for (size_t i = 0; i < m->sc.line_count; i++) {
         const RenderLine *ln = &m->sc.lines[i];
         double lo = ln->pts[0].y, hi = ln->pts[0].y, lox = ln->pts[0].x,
@@ -2224,102 +2358,95 @@ static void draw_frame(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
         bool hot = false, dim = false;
         if (app->sel_active) {
             if (app->sel_is_branch) {
-                hot = ln->kind == RENDER_LINE_BRANCH &&
-                      ln->from < m->lay.commit_count &&
-                      m->lay.commits[ln->from].owner == app->sel_branch;
-                dim = !hot;
+                bool owned = ln->from < m->lay.commit_count &&
+                             m->lay.commits[ln->from].owner == app->sel_branch;
+                hot = ln->from == app->sel_commit ||
+                      (owned && ln->kind != RENDER_LINE_MERGE_PARENT);
+                dim = !hot && !owned;
             } else {
                 hot = ln->from == app->sel_commit || ln->to == app->sel_commit;
             }
         }
         uint8_t rgb[3];
         render_line_color(ln, rgb);
-        Uint8 alpha = 178;
-        float w = 1.6f * (float)v->zoom;
+        Uint8 alpha = 220;
+        float w = 1.1f * (float)v->zoom;
         if (ln->kind == RENDER_LINE_MERGE_PARENT) {
             /* il merge non e' una catena: piu' sottile, freddo e trasparente,
              * cosi' resta distinto ma non domina il grafo */
-            alpha = 138;
-            w = 1.1f * (float)v->zoom;
+            alpha = 170;
+            w = 0.9f * (float)v->zoom;
         } else if (ln->dashed) {
             alpha = 200;
-            w = 1.3f * (float)v->zoom;
+            w = 1.1f * (float)v->zoom;
         }
         if (hot) {
             alpha = 255;
-            w = 2.5f * (float)v->zoom;
+            w = 1.8f * (float)v->zoom;
         } else if (dim) {
-            alpha = 45;
+            alpha = 95;
         }
         SDL_SetRenderDrawColor(ren, rgb[0], rgb[1], rgb[2], alpha);
         stroke_path(ren, v, ln, w);
     }
 
-    /* punti dei commit (in ordine di riga: si puo' interrompere presto) */
-    float r = DOT_R * (float)v->zoom;
     for (size_t i = 0; i < m->sc.dot_count; i++) {
         const RenderDot *d = &m->sc.dots[i];
         if ((double)d->row < r0)
             continue;
         if ((double)d->row > r1)
             break;
-        bool hot = false;
-        Uint8 alpha = 255;
-        if (app->sel_active && app->sel_is_branch) {
-            hot = d->commit < m->lay.commit_count &&
-                  m->lay.commits[d->commit].owner == app->sel_branch;
-            alpha = hot ? 255 : 55;
-        } else if (app->sel_active) {
-            hot = d->commit == app->sel_commit;
-        }
-        uint8_t rgb[3];
-        render_lane_color(d->lane, rgb);
-        float cx = px(v, d->p.x), cy = py(v, d->p.y);
-        if (hot) {
-            SDL_SetRenderDrawColor(ren, 120, 220, 255, 255);
-            fill_circle(ren, cx, cy, r + 4.0f * (float)v->zoom);
-        }
-        if (d->head) {
-            SDL_SetRenderDrawColor(ren, 245, 246, 250, alpha);
-            fill_circle(ren, cx, cy, r + 3.0f * (float)v->zoom);
-        }
-        if (d->merge_target) {
-            /* anello della destinazione di un merge: dice dove arriva davvero
-             * l'arco anche se il branch prosegue oltre */
-            SDL_SetRenderDrawColor(ren, 150, 170, 196, alpha);
-            fill_circle(ren, cx, cy, r + 2.1f * (float)v->zoom);
-        }
-        if (d->anon) {
-            SDL_SetRenderDrawColor(ren, (Uint8)(rgb[0] / 2 + 60),
-                                   (Uint8)(rgb[1] / 2 + 60),
-                                   (Uint8)(rgb[2] / 2 + 60), alpha);
-        } else {
-            SDL_SetRenderDrawColor(ren, rgb[0], rgb[1], rgb[2], alpha);
-        }
-        fill_circle(ren, cx, cy, r);
+        if (d->p.x < c0 || d->p.x > c1)
+            continue;
+        if (d->commit >= m->data.commit_count ||
+            d->commit >= m->lay.commit_count)
+            continue;
+        bool branch_selection = app->sel_active && app->sel_is_branch;
+        bool hot = app->sel_active &&
+                   (d->commit == app->sel_commit ||
+                    (branch_selection && m->lay.commits[d->commit].owner ==
+                                             app->sel_branch));
+        draw_commit_card(ren, font, app, d, m->data.commits[d->commit].hash,
+                         hot, branch_selection && !hot);
     }
 
-    /* etichette dei riferimenti: nodi arrotondati, gruppi uniti e impilati
-     * senza sovrapposizioni (slot calcolati da render_relayout_labels) */
+    /* Blocchi-commit dei branch e etichette dei tag. I tag stanno sul commit
+     * puntato; i blocchi branch occupano una riga propria sotto il primo
+     * commit di ciascun ramo. I blocchi si disegnano sempre (come le card dei
+     * commit), con il solo testo condizionato a font e zoom, per ultimi e
+     * sopra a tutto il resto del grafo. */
+    float label_pt = LABEL_PT * (float)v->zoom;
     if (font && v->zoom >= LABEL_MIN_ZOOM) {
-        float label_pt = LABEL_PT * (float)v->zoom;
         TTF_SetFontSize(font, label_pt);
         for (size_t i = 0; i < m->sc.anchor_count; i++) {
             const RenderAnchor *a = &m->sc.anchors[i];
-            double cy0 = a->p.y + (double)a->slot - a->h / 2.0;
-            double cy1 = cy0 + a->h;
-            double cx0 = a->p.x + RENDER_LABEL_DX;
-            double cx1 = cx0 + a->w;
-            if (cy1 < r0 || cy0 > r1 || cx1 < c0 || cx0 > c1)
+            double y0, y1, x1;
+            render_label_rect(a, NULL, &y0, &x1, &y1);
+            if (y1 < r0 || y0 > r1 || x1 < c0 || a->p.x > c1)
                 continue;
             Uint8 alpha = 255;
             if (app->sel_active && app->sel_is_branch &&
-                !render_anchor_has_branch(a, app->sel_branch))
+                (a->commit >= m->lay.commit_count ||
+                 m->lay.commits[a->commit].owner != app->sel_branch))
                 alpha = 70;
             draw_anchor(ren, font, app, v, a, label_pt, alpha);
         }
-        TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
     }
+    for (size_t i = 0; i < m->sc.block_count; i++) {
+        const RenderBranchBlock *b = &m->sc.blocks[i];
+        double x0, y0, x1, y1;
+        render_block_rect(b, &x0, &y0, &x1, &y1);
+        if (y1 < r0 || y0 > r1 || x1 < c0 || x0 > c1)
+            continue;
+        Uint8 alpha = 255;
+        if (app->sel_active && app->sel_is_branch &&
+            !render_block_has_branch(b, app->sel_branch))
+            alpha = 165;
+        draw_branch_block(ren, font, app, v, b, label_pt, alpha);
+    }
+    if (font)
+        TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
+    SDL_SetRenderClipRect(ren, NULL);
 
     if (app->panel_on)
         draw_panel(ren, font, m, app);
@@ -2415,7 +2542,8 @@ static void handle_toolbar_click(Model *m, App *app, SDL_Window *win,
     }
 }
 
-/* Click sinistro senza trascinamento: toolbar, commit, etichetta o vuoto. */
+/* Click sinistro senza trascinamento: toolbar, commit, blocco branch,
+ * etichetta tag o vuoto. */
 static void handle_click(Model *m, App *app, SDL_Window *win, float mx,
                          float my)
 {
@@ -2429,7 +2557,7 @@ static void handle_click(Model *m, App *app, SDL_Window *win, float mx,
         return;
     }
     app_set_search_focus(app, win, false);
-    if (app->panel_on && mx >= (float)(app->win_w - PANEL_W)) {
+    if (app->panel_on && mx >= (float)app->view.width) {
         size_t idx = 0;
         if (search_list_row_at(app, mx, my, &idx)) {
             app->search_hit_pos = idx;
@@ -2440,26 +2568,27 @@ static void handle_click(Model *m, App *app, SDL_Window *win, float mx,
     if (my >= (float)(app->win_h - STATUS_H))
         return; /* la barra di stato non seleziona */
     const View *v = &app->view;
-    double sx = (mx - MARGIN_X) / (LANE_W * v->zoom) + v->off_x;
-    double sy = (my - MARGIN_Y - TOOLBAR_H) / (ROW_H * v->zoom) + v->off_y;
-    double rx = (DOT_R + 5.0) / (LANE_W * v->zoom);
-    double ry = (DOT_R + 5.0) / (ROW_H * v->zoom);
-    size_t ci = render_commit_at(&m->sc, sx, sy, rx, ry);
+    double sx = (mx - view_margin_x(v)) / (LANE_W * v->zoom) + v->off_x;
+    double sy = (my - view_margin_y(v) - TOOLBAR_H) / (ROW_H * v->zoom) + v->off_y;
+    size_t ci = render_commit_box_at(&m->sc, sx, sy, COMMIT_W / (2.0 * LANE_W),
+                                     COMMIT_H / (2.0 * ROW_H));
     if (ci != NO_IDX) {
         app_select_commit(m, app, ci);
         return;
     }
-    size_t ai = app->view.zoom >= LABEL_MIN_ZOOM
+    size_t bi = render_block_at(&m->sc, sx, sy);
+    if (bi != NO_IDX) {
+        const RenderBranchBlock *b = &m->sc.blocks[bi];
+        if (b->branch != NO_IDX)
+            app_select_branch(m, app, b->branch);
+        return;
+    }
+    size_t ai = app->font && v->zoom >= LABEL_MIN_ZOOM
                     ? render_label_at(&m->sc, sx, sy)
                     : NO_IDX;
     if (ai != NO_IDX) {
         const RenderAnchor *a = &m->sc.anchors[ai];
-        /* un'etichetta unita' seleziona il branch rappresentante (HEAD
-         * locale se presente, altrimenti un locale, poi un remoto) */
-        if (a->kind == RENDER_LABEL_BRANCH && a->branch != NO_IDX)
-            app_select_branch(m, app, a->branch);
-        else
-            app_select_commit(m, app, a->commit);
+        app_select_commit(m, app, a->commit);
         return;
     }
     app_clear_selection(app);
@@ -2536,9 +2665,9 @@ static void handle_key(const SDL_KeyboardEvent *k, Model *m, App *app,
     else if (k->key == SDLK_UP)
         v->off_y -= 1;
     else if (k->key == SDLK_RIGHT)
-        v->off_x += 1;
+        v->off_x += 0.25;
     else if (k->key == SDLK_LEFT)
-        v->off_x -= 1;
+        v->off_x -= 0.25;
     else if (k->key == SDLK_PAGEDOWN)
         v->off_y += 10;
     else if (k->key == SDLK_PAGEUP)
@@ -2701,7 +2830,7 @@ int main(int argc, char **argv)
     app.win_w = win_w;
     app.win_h = win_h;
     app.font = font;
-    update_label_widths(&m.sc, font);
+    prepare_graph_labels(&m.sc, font);
     SDL_GetWindowSizeInPixels(win, &app.win_w, &app.win_h);
     app_resize(&m, &app);
     if (!app_prepare(&m, &app, &opt, prep_err, sizeof prep_err)) {
@@ -2806,7 +2935,7 @@ int main(int argc, char **argv)
                         app_resize(&m, &app);
                     } else {
                         app.view.off_y -= ev.wheel.y;
-                        app.view.off_x -= ev.wheel.x;
+                        app.view.off_x -= ev.wheel.x * 0.25;
                         view_clamp(&app.view, m.sc.extent_x, m.sc.extent_y);
                     }
                 } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&

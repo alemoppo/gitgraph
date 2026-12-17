@@ -9,7 +9,8 @@
 
 #define NO_IDX ((size_t)-1)
 
-/* Palette delle corsie: 16 colori distinti e leggibili su fondo scuro. */
+/* Palette delle corsie: 16 colori distinti e deterministici. La GUI a
+ * riquadri non la usa piu'; resta per API e test. */
 static const uint8_t g_palette[RENDER_PALETTE_SIZE][3] = {
     { 0xF0, 0x6A, 0x6A }, { 0xF0, 0xA6, 0x3A }, { 0xE8, 0xD1, 0x4A },
     { 0x8F, 0xD1, 0x4A }, { 0x4F, 0xC1, 0x6A }, { 0x3A, 0xC1, 0xA6 },
@@ -27,38 +28,17 @@ void render_lane_color(size_t lane, uint8_t out[3])
     out[2] = c[2];
 }
 
-static uint8_t mix_channel(uint8_t a, uint8_t b, double t)
-{
-    double v = (double)a * (1.0 - t) + (double)b * t;
-    if (v < 0.0)
-        v = 0.0;
-    if (v > 255.0)
-        v = 255.0;
-    return (uint8_t)(v + 0.5);
-}
-
 void render_line_color(const RenderLine *line, uint8_t out[3])
 {
-    size_t lane = line ? line->lane : 0;
-    const uint8_t *base = g_palette[lane % RENDER_PALETTE_SIZE];
-    RenderLineKind kind = line ? line->kind : RENDER_LINE_FIRST_PARENT;
-    bool dashed = line ? line->dashed : false;
-    if (kind == RENDER_LINE_MERGE_PARENT) {
-        /* merge: tinta fredda, distinta dalle catene ma poco satura */
-        static const uint8_t merge[3] = { 108, 128, 154 };
-        for (int i = 0; i < 3; i++)
-            out[i] = mix_channel(base[i], merge[i], 0.68);
-    } else if (dashed) {
-        /* relazione ambigua: ocra attenuato, riconoscibile dal tratteggio */
-        static const uint8_t ambiguous[3] = { 196, 164, 102 };
-        for (int i = 0; i < 3; i++)
-            out[i] = mix_channel(base[i], ambiguous[i], 0.66);
-    } else {
-        /* catene e diramazioni: colore della corsia meno saturo */
-        static const uint8_t slate[3] = { 84, 92, 108 };
-        for (int i = 0; i < 3; i++)
-            out[i] = mix_channel(base[i], slate[i], 0.46);
-    }
+    static const uint8_t chain[3] = { 99, 112, 128 };
+    static const uint8_t merge[3] = { 100, 113, 166 };
+    static const uint8_t ambiguous[3] = { 160, 113, 48 };
+    const uint8_t *color = chain;
+    if (line && line->kind == RENDER_LINE_MERGE_PARENT)
+        color = merge;
+    else if (line && line->dashed)
+        color = ambiguous;
+    memcpy(out, color, 3);
 }
 
 /* Riempie una polilinea secondo la convenzione della scena. Ogni riga ha un
@@ -89,10 +69,13 @@ static size_t route_line(RenderPt pts[RENDER_MAX_POINTS], RenderPt a, RenderPt b
     return 3;
 }
 
-/* Voce di etichetta: un riferimento (branch o tag) alla sua punta. */
+/* Tipo di voce da raggruppare: un branch al suo primo commit (diventa un
+ * riquadro-commit) o un tag alla sua punta (resta un'etichetta laterale). */
+typedef enum { ENTRY_BRANCH, ENTRY_TAG } EntryKind;
+
 typedef struct {
     size_t commit;
-    RenderLabelKind kind;
+    EntryKind kind;
     const char *name;
     size_t branch; /* indice del branch (SIZE_MAX per un tag) */
     bool is_head;
@@ -111,10 +94,46 @@ static int cmp_entry(const void *pa, const void *pb)
     return strcmp(a->name, b->name);
 }
 
-/* Costruisce le etichette: una per (commit puntato, tipo). I riferimenti di un
- * branch con punta fuori dal log o nascosta dal filtro non producono etichetta
- * (non c'e' una cella a cui ancorarli); con RENDER_F_HIDE_REMOTES i nomi
- * remoti non entrano nei gruppi. Le coordinate sono quelle compatte. */
+/* Scelta del commit a cui ancorare l'etichetta di un branch: il piu' vecchio
+ * commit visibile posseduto dal ramo, cioe' il suo primo commit in basso nel
+ * grafo. Un alias senza commit propri eredita il primo commit solo se ha la
+ * stessa punta di un branch con commit propri (per esempio un remoto specchio
+ * del locale); altrimenti resta sulla propria punta, come il branch
+ * fast-forward che punta a un commit ormai posseduto da main. La punta deve
+ * essere visibile come prima; se nessun commit posseduto e' visibile si
+ * ripiega sulla punta, cosi' un branch senza commit propri non sparisce.
+ * `has_commit` dice se il branch possiede commit nel layout (anche nascosti),
+ * `oldest` e' il piu' vecchio commit visibile posseduto da ciascun ramo,
+ * `tip_anchor` il primo commit dei branch con commit propri indicizzato per
+ * commit di punta (NO_IDX se nessuno). */
+static size_t branch_start_commit(const Layout *lay, const History *hist,
+                                  size_t bi, const size_t *row_of,
+                                  const bool *has_commit,
+                                  const size_t *oldest,
+                                  const size_t *tip_anchor)
+{
+    if (!hist || bi >= hist->branch_count || !lay || bi >= lay->node_count)
+        return NO_IDX;
+    size_t tip_row = lay->nodes[bi].row;
+    if (tip_row == NO_IDX || tip_row >= lay->commit_count ||
+        row_of[tip_row] == NO_IDX)
+        return NO_IDX;
+    if (has_commit[bi])
+        return oldest[bi] != NO_IDX ? oldest[bi] : tip_row;
+    size_t tip = hist->branches[bi].tip_pos;
+    if (tip != NO_IDX && tip < lay->commit_count &&
+        tip_anchor[tip] != NO_IDX)
+        return tip_anchor[tip];
+    return tip_row;
+}
+
+/* Costruisce i blocchi dei branch e le etichette dei tag: un blocco per
+ * primo commit (tutti i branch che partono da li' uniti in un solo riquadro)
+ * e un'etichetta per commit puntato (tag uniti). I branch con punta fuori dal
+ * log o nascosta dal filtro non producono blocco; con RENDER_F_HIDE_REMOTES i
+ * nomi remoti non entrano nei gruppi. Nel testo di un blocco il branch
+ * rappresentante (preferisce il locale HEAD) viene per primo, cosi' anche
+ * l'abbreviazione del disegno lo mostra. Le coordinate sono quelle compatte. */
 static void build_labels(Render *out, const GitData *data, const History *hist,
                          const Layout *lay, const size_t *row_of,
                          const size_t *lane_of, unsigned flags)
@@ -124,21 +143,48 @@ static void build_labels(Render *out, const GitData *data, const History *hist,
     LabelEntry *ents = xmalloc((cap ? cap : 1) * sizeof(LabelEntry));
     size_t ne = 0;
     if (hist) {
-        for (size_t i = 0; i < hist->branch_count; i++) {
+        size_t bc = hist->branch_count;
+        bool *has_commit = xcalloc(bc ? bc : 1, sizeof(bool));
+        size_t *oldest = xmalloc((bc ? bc : 1) * sizeof(size_t));
+        size_t *tip_anchor = xmalloc((lay->commit_count ? lay->commit_count : 1) *
+                                     sizeof(size_t));
+        for (size_t bi = 0; bi < bc; bi++)
+            oldest[bi] = NO_IDX;
+        for (size_t ci = 0; ci < lay->commit_count; ci++)
+            tip_anchor[ci] = NO_IDX;
+        for (size_t ci = 0; ci < lay->commit_count; ci++) {
+            size_t owner = lay->commits[ci].owner;
+            if (owner == NO_IDX || owner >= bc)
+                continue;
+            has_commit[owner] = true;
+            if (row_of[ci] != NO_IDX)
+                oldest[owner] = ci; /* indici crescenti: l'ultimo e' il piu' vecchio */
+        }
+        for (size_t bi = 0; bi < bc; bi++) {
+            size_t tip = hist->branches[bi].tip_pos;
+            if (has_commit[bi] && oldest[bi] != NO_IDX && tip != NO_IDX &&
+                tip < lay->commit_count && tip_anchor[tip] == NO_IDX)
+                tip_anchor[tip] = oldest[bi];
+        }
+        for (size_t i = 0; i < bc; i++) {
             if ((flags & RENDER_F_HIDE_REMOTES) && hist->branches[i].is_remote)
                 continue;
-            size_t row = lay->nodes[i].row;
-            if (row == NO_IDX || row >= lay->commit_count ||
-                row_of[row] == NO_IDX)
+            size_t commit = branch_start_commit(lay, hist, i, row_of,
+                                                has_commit, oldest,
+                                                tip_anchor);
+            if (commit == NO_IDX)
                 continue;
-            ents[ne].commit = row;
-            ents[ne].kind = RENDER_LABEL_BRANCH;
+            ents[ne].commit = commit;
+            ents[ne].kind = ENTRY_BRANCH;
             ents[ne].name = hist->branches[i].name;
             ents[ne].branch = i;
             ents[ne].is_head = hist->branches[i].is_head;
             ents[ne].is_remote = hist->branches[i].is_remote;
             ne++;
         }
+        free(has_commit);
+        free(oldest);
+        free(tip_anchor);
     }
     if (data) {
         for (size_t i = 0; i < data->ref_count; i++) {
@@ -149,7 +195,7 @@ static void build_labels(Render *out, const GitData *data, const History *hist,
                 row_of[ci] == NO_IDX)
                 continue;
             ents[ne].commit = ci;
-            ents[ne].kind = RENDER_LABEL_TAG;
+            ents[ne].kind = ENTRY_TAG;
             ents[ne].name = data->refs[i].name;
             ents[ne].branch = NO_IDX;
             ents[ne].is_head = false;
@@ -164,12 +210,12 @@ static void build_labels(Render *out, const GitData *data, const History *hist,
     qsort(ents, ne, sizeof(LabelEntry), cmp_entry);
 
     out->anchors = xcalloc(ne, sizeof(RenderAnchor));
-    size_t gi = 0;
+    out->blocks = xcalloc(ne, sizeof(RenderBranchBlock));
+    size_t nblocks = 0, nanchors = 0;
     for (size_t i = 0; i < ne;) {
         size_t commit = ents[i].commit;
-        int slot = 0;
         while (i < ne && ents[i].commit == commit) {
-            RenderLabelKind kind = ents[i].kind;
+            EntryKind kind = ents[i].kind;
             bool is_head = false, has_remote = false, has_local = false;
             size_t rep = NO_IDX;
             bool rep_remote = true;
@@ -181,7 +227,7 @@ static void build_labels(Render *out, const GitData *data, const History *hist,
                 if (sb.len)
                     sb_append(&sb, ", ");
                 sb_append(&sb, ents[i].name);
-                if (kind == RENDER_LABEL_BRANCH) {
+                if (kind == ENTRY_BRANCH) {
                     /* rappresentante: prima il locale che e' HEAD, poi un
                      * locale qualsiasi, infine un remoto */
                     bool better = rep == NO_IDX;
@@ -198,35 +244,131 @@ static void build_labels(Render *out, const GitData *data, const History *hist,
                 }
                 is_head = is_head || ents[i].is_head;
                 has_remote = has_remote || ents[i].is_remote;
-                if (kind == RENDER_LABEL_BRANCH && !ents[i].is_remote)
+                if (kind == ENTRY_BRANCH && !ents[i].is_remote)
                     has_local = true;
                 i++;
             }
-            RenderAnchor *an = &out->anchors[gi++];
-            if (kind == RENDER_LABEL_BRANCH && i > group_begin) {
-                an->branches = xmalloc((i - group_begin) * sizeof(size_t));
-                an->branch_count = i - group_begin;
-                for (size_t k = 0; k < an->branch_count; k++)
-                    an->branches[k] = ents[group_begin + k].branch;
+            if (kind == ENTRY_BRANCH && rep != NO_IDX &&
+                ents[group_begin].branch != rep) {
+                const char *rep_name = NULL;
+                for (size_t k = group_begin; k < i && !rep_name; k++)
+                    if (ents[k].branch == rep)
+                        rep_name = ents[k].name;
+                if (rep_name) {
+                    StrBuf ordered;
+                    sb_init(&ordered);
+                    sb_append(&ordered, rep_name);
+                    for (size_t k = group_begin; k < i; k++) {
+                        if (ents[k].branch == rep)
+                            continue;
+                        sb_append(&ordered, ", ");
+                        sb_append(&ordered, ents[k].name);
+                    }
+                    sb_free(&sb);
+                    sb = ordered;
+                }
             }
-            an->p.x = (double)lane_of[lay->commits[commit].lane];
-            an->p.y = (double)row_of[commit];
-            an->row = row_of[commit];
-            an->commit = commit;
-            an->slot = slot++;
-            an->kind = kind;
-            an->text = sb.data; /* il buffer passa alla scena */
-            an->is_head = is_head;
-            an->has_remote = has_remote;
-            an->has_local = has_local;
-            an->branch = rep;
-            an->w = RENDER_LABEL_PAD +
-                    RENDER_LABEL_CHAR * (double)strlen(sb.data);
-            an->h = RENDER_LABEL_H;
+            if (kind == ENTRY_BRANCH) {
+                RenderBranchBlock *b = &out->blocks[nblocks++];
+                b->branches = xmalloc((i - group_begin) * sizeof(size_t));
+                b->branch_count = i - group_begin;
+                for (size_t k = 0; k < b->branch_count; k++)
+                    b->branches[k] = ents[group_begin + k].branch;
+                b->p.x = (double)lane_of[lay->commits[commit].lane];
+                b->p.y = (double)row_of[commit] + RENDER_BLOCK_DY;
+                b->row = row_of[commit]; /* rimappata da insert_branch_rows() */
+                b->commit = commit;
+                b->text = sb.data; /* il buffer passa alla scena */
+                b->is_head = is_head;
+                b->has_remote = has_remote;
+                b->has_local = has_local;
+                b->branch = rep;
+                b->w = RENDER_CARD_W;
+                b->h = RENDER_CARD_H;
+            } else {
+                RenderAnchor *an = &out->anchors[nanchors++];
+                an->p.x = (double)lane_of[lay->commits[commit].lane];
+                an->p.y = (double)row_of[commit];
+                an->row = row_of[commit]; /* rimappata da insert_branch_rows() */
+                an->commit = commit;
+                an->slot = 0;
+                an->kind = RENDER_LABEL_TAG;
+                an->text = sb.data; /* il buffer passa alla scena */
+                an->w = RENDER_CARD_W;
+                an->h = RENDER_LABEL_H;
+            }
         }
     }
-    out->anchor_count = gi;
+    out->block_count = nblocks;
+    out->anchor_count = nanchors;
+    if (nblocks == 0) {
+        free(out->blocks);
+        out->blocks = NULL;
+    }
+    if (nanchors == 0) {
+        free(out->anchors);
+        out->anchors = NULL;
+    }
     free(ents);
+}
+
+/* Assegna a ogni blocco-branch una riga propria subito sotto il commit di
+ * partenza e fa slittare di una riga tutto cio' che segue: commit, archi,
+ * etichette tag e blocchi. Il grafo si allunga come se ogni blocco fosse un
+ * nodo in piu' (il "commit zero" del ramo). `base_rows` e' il numero di righe
+ * prima dell'inserimento; le righe dei commit sono i ranghi compatti. */
+static void insert_branch_rows(Render *r, size_t base_rows)
+{
+    if (!r || r->block_count == 0 || base_rows == 0)
+        return;
+    bool *has_block = xcalloc(base_rows, sizeof(bool));
+    for (size_t i = 0; i < r->block_count; i++) {
+        size_t row = r->blocks[i].row;
+        if (row < base_rows)
+            has_block[row] = true;
+    }
+    size_t *new_row = xmalloc(base_rows * sizeof(size_t));
+    size_t inserted = 0;
+    for (size_t row = 0; row < base_rows; row++) {
+        new_row[row] = row + inserted;
+        if (has_block[row])
+            inserted++;
+    }
+    if (inserted > 0) {
+        for (size_t i = 0; i < r->dot_count; i++) {
+            RenderDot *d = &r->dots[i];
+            if (d->row < base_rows) {
+                d->row = new_row[d->row];
+                d->p.y = (double)d->row;
+            }
+        }
+        for (size_t i = 0; i < r->line_count; i++) {
+            RenderLine *ln = &r->lines[i];
+            for (size_t k = 0; k < ln->n; k++) {
+                double oy = ln->pts[k].y;
+                if (oy >= 0.0 && oy < (double)base_rows &&
+                    (double)(size_t)oy == oy)
+                    ln->pts[k].y = (double)new_row[(size_t)oy];
+            }
+        }
+        for (size_t i = 0; i < r->anchor_count; i++) {
+            RenderAnchor *a = &r->anchors[i];
+            if (a->row < base_rows) {
+                a->row = new_row[a->row];
+                a->p.y = (double)a->row;
+            }
+        }
+        for (size_t i = 0; i < r->block_count; i++) {
+            RenderBranchBlock *b = &r->blocks[i];
+            if (b->row < base_rows) {
+                b->row = new_row[b->row];
+                b->p.y = (double)b->row + RENDER_BLOCK_DY;
+            }
+        }
+        r->rows = base_rows + inserted;
+    }
+    free(new_row);
+    free(has_block);
 }
 
 void render_label_rect(const RenderAnchor *a, double *x0, double *y0,
@@ -240,6 +382,19 @@ void render_label_rect(const RenderAnchor *a, double *x0, double *y0,
         *x1 = a->p.x + RENDER_LABEL_DX + a->w;
     if (y1)
         *y1 = a->p.y + (double)a->slot + a->h / 2.0;
+}
+
+void render_block_rect(const RenderBranchBlock *b, double *x0, double *y0,
+                       double *x1, double *y1)
+{
+    if (x0)
+        *x0 = b->p.x - b->w / 2.0;
+    if (y0)
+        *y0 = b->p.y - b->h / 2.0;
+    if (x1)
+        *x1 = b->p.x + b->w / 2.0;
+    if (y1)
+        *y1 = b->p.y + b->h / 2.0;
 }
 
 /* Distanza minima fra due rettangoli di etichette, in unita' di scena. */
@@ -269,6 +424,16 @@ static void update_extent(Render *r)
         if (y1 + 0.15 > ey)
             ey = y1 + 0.15;
     }
+    for (size_t i = 0; i < r->block_count; i++) {
+        double x0, y0, x1, y1;
+        render_block_rect(&r->blocks[i], &x0, &y0, &x1, &y1);
+        (void)x0;
+        (void)y0;
+        if (x1 + 0.15 > ex)
+            ex = x1 + 0.15;
+        if (y1 + 0.15 > ey)
+            ey = y1 + 0.15;
+    }
     r->extent_x = ex;
     r->extent_y = ey;
 }
@@ -276,8 +441,8 @@ static void update_extent(Render *r)
 /* Prova a sistemare il gruppo [begin, end) con il primo ancoraggio a `base`.
  * Restituisce false se un'etichetta del gruppo entrerebbe in collisione con una
  * gia' sistemata prima del gruppo (in tal caso chiamante prova un altro base).
- * Le collisioni interne al gruppo si risolvono aumentando lo slot, cosi'
- * branch e tag restano impilati anche con misure del font inattese. */
+ * Le eventuali collisioni interne al gruppo si risolvono aumentando lo slot,
+ * cosi' le etichette restano impilate anche con misure del font inattese. */
 static bool place_group_base(Render *r, size_t begin, size_t end, int base)
 {
     int prev_slot = 0;
@@ -391,6 +556,34 @@ void render_relayout_labels(Render *r)
             place_group_base(r, begin, i, fallback);
     }
     update_extent(r);
+}
+
+void render_place_row_labels(Render *r)
+{
+    for (size_t i = 0; i < r->anchor_count; i++) {
+        RenderAnchor *a = &r->anchors[i];
+        a->slot = RENDER_TAG_DY;
+        if (a->h > RENDER_LABEL_H)
+            a->h = RENDER_LABEL_H;
+    }
+    for (size_t i = 0; i < r->block_count; i++)
+        if (r->blocks[i].h > RENDER_CARD_H)
+            r->blocks[i].h = RENDER_CARD_H;
+    update_extent(r);
+}
+
+size_t render_commit_box_at(const Render *r, double x, double y,
+                            double half_w, double half_h)
+{
+    for (size_t i = 0; i < r->dot_count; i++) {
+        const RenderDot *d = &r->dots[i];
+        if (d->p.y > y + half_h)
+            break;
+        if (d->p.y >= y - half_h &&
+            d->p.x >= x - half_w && d->p.x <= x + half_w)
+            return d->commit;
+    }
+    return NO_IDX;
 }
 
 /* Raggiungibilita' in avanti dai genitori: segna i commit visibili partendo
@@ -532,7 +725,8 @@ void render_build(Render *out, const GitData *data, const History *hist,
     for (size_t l = 0; l < nlanes; l++)
         lane_of[l] = used[l] ? nl++ : NO_IDX;
     out->lane_count = nl;
-    out->rows = compact ? nvis : lay->rows;
+    size_t base_rows = compact ? nvis : lay->rows;
+    out->rows = base_rows;
 
     size_t head_ci = NO_IDX;
     if (data && data->head_hash)
@@ -602,23 +796,24 @@ void render_build(Render *out, const GitData *data, const History *hist,
     }
     out->line_count = nlines;
 
-    /* etichette: un gruppo per (commit puntato visibile, tipo), alla corsia
-     * compatta del commit. I nomi dello stesso gruppo si uniscono; i gruppi
-     * dello stesso commit si impilano con uno slot crescente (branch prima dei
-     * tag). */
+    /* riferimenti: un blocco per primo commit del branch (nomi uniti, col
+     * rappresentante per primo) e un'etichetta per commit puntato dai tag.
+     * I blocchi occupano una riga propria sotto il primo commit del ramo e
+     * allungano il grafo; le etichette restano sul commit puntato. */
     build_labels(out, data, hist, lay, row_of, lane_of, flags);
+    insert_branch_rows(out, base_rows);
     render_relayout_labels(out);
     free(row_of);
     free(lane_of);
     free(used);
 }
 
-bool render_anchor_has_branch(const RenderAnchor *a, size_t branch)
+bool render_block_has_branch(const RenderBranchBlock *b, size_t branch)
 {
-    if (!a || a->kind != RENDER_LABEL_BRANCH)
+    if (!b)
         return false;
-    for (size_t i = 0; i < a->branch_count; i++)
-        if (a->branches[i] == branch)
+    for (size_t i = 0; i < b->branch_count; i++)
+        if (b->branches[i] == branch)
             return true;
     return false;
 }
@@ -629,11 +824,17 @@ void render_free(Render *r)
         return;
     for (size_t i = 0; i < r->anchor_count; i++) {
         free(r->anchors[i].text);
-        free(r->anchors[i].branches);
+        free(r->anchors[i].display_text);
+    }
+    for (size_t i = 0; i < r->block_count; i++) {
+        free(r->blocks[i].text);
+        free(r->blocks[i].display_text);
+        free(r->blocks[i].branches);
     }
     free(r->dots);
     free(r->lines);
     free(r->anchors);
+    free(r->blocks);
     memset(r, 0, sizeof *r);
 }
 
@@ -673,10 +874,23 @@ size_t render_label_at(const Render *r, double x, double y)
 {
     if (!r)
         return NO_IDX;
-    /* dal fondo: l'ultimo gruppo disegnato e' quello col slot piu' alto */
+    /* dal fondo: l'ultima etichetta disegnata e' quella col slot piu' alto */
     for (size_t i = r->anchor_count; i > 0; i--) {
         double x0, y0, x1, y1;
         render_label_rect(&r->anchors[i - 1], &x0, &y0, &x1, &y1);
+        if (x >= x0 && x <= x1 && y >= y0 && y <= y1)
+            return i - 1;
+    }
+    return NO_IDX;
+}
+
+size_t render_block_at(const Render *r, double x, double y)
+{
+    if (!r)
+        return NO_IDX;
+    for (size_t i = r->block_count; i > 0; i--) {
+        double x0, y0, x1, y1;
+        render_block_rect(&r->blocks[i - 1], &x0, &y0, &x1, &y1);
         if (x >= x0 && x <= x1 && y >= y0 && y <= y1)
             return i - 1;
     }

@@ -19,14 +19,16 @@
  * con l'indice del commit (HEAD e anonimi marcati); un arco per ogni arco tra
  * commit, col gomito sulla riga giusta (primo genitore verticale, diramazione
  * e merge a 3 punti, diramazione ambigua tratteggiata, destinazione del merge
- * marcata); un'ancora per branch col branch rappresentante del gruppo; colori
- * di corsia deterministici; due costruzioni identiche; ricerca sotto il
- * puntatore di punti ed etichette; testo del pannello (hash completo, autore,
- * data, messaggio a capo max 12 righe, genitori con "(merge)", riferimenti,
- * ramo, stato, motivo, padre suggerito); filtri (maschera, compattazione senza
- * buchi, archi ed etichette nascosti, caso R, invarianza di Layout e History);
- * un layout vuoto produce una scena vuota. Esce con 0 se tutti i test
- * passano, 1 se qualcuno fallisce, 2 su errore di preparazione.
+ * marcata); un blocco-commit verde per ciascun primo commit di branch (nomi
+ * uniti, rappresentante che preferisce HEAD) sotto il commit e un'etichetta
+ * gialla per i tag sul commit puntato; colori di corsia deterministici; due
+ * costruzioni identiche; ricerca sotto il puntatore di punti, blocchi ed
+ * etichette; testo del pannello (hash completo, autore, data, messaggio a capo
+ * max 12 righe, genitori con "(merge)", riferimenti, ramo, stato, motivo,
+ * padre suggerito); filtri (maschera, compattazione senza buchi, archi,
+ * blocchi ed etichette nascosti, caso R, invarianza di Layout e History); un
+ * layout vuoto produce una scena vuota. Esce con 0 se tutti i test passano, 1
+ * se qualcuno fallisce, 2 su errore di preparazione.
  */
 #include "config.h"
 #include "gitdata.h"
@@ -35,6 +37,7 @@
 #include "render.h"
 #include "util.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -207,7 +210,10 @@ static void test_hand_built(void)
 
     CHECK(sc.dot_count == 3, "punti: attesi 3, ottenuti %zu", sc.dot_count);
     CHECK(sc.line_count == 3, "archi: attesi 3, ottenuti %zu", sc.line_count);
-    CHECK(sc.anchor_count == 0, "ancore: attese 0, ottenute %zu", sc.anchor_count);
+    CHECK(sc.anchor_count == 0,
+          "etichette tag: attese 0, ottenute %zu", sc.anchor_count);
+    CHECK(sc.block_count == 0, "blocchi branch: attesi 0, ottenuti %zu",
+          sc.block_count);
     CHECK(sc.lane_count == 2, "corsie: attese 2, ottenute %zu", sc.lane_count);
     CHECK(sc.rows == 3, "righe: attese 3, ottenute %zu", sc.rows);
 
@@ -344,7 +350,8 @@ static void test_empty(void)
     memset(&lay, 0, sizeof lay);
     Render sc;
     render_build(&sc, NULL, NULL, &lay, NULL);
-    CHECK(sc.dot_count == 0 && sc.line_count == 0 && sc.anchor_count == 0,
+    CHECK(sc.dot_count == 0 && sc.line_count == 0 && sc.anchor_count == 0 &&
+              sc.block_count == 0,
           "scena vuota");
     CHECK(sc.lane_count == 0 && sc.rows == 0, "corsie e righe a zero");
     render_free(&sc);
@@ -388,7 +395,8 @@ static void test_line_colors(void)
     render_line_color(&merge, m);
     render_line_color(&amb, a);
     render_lane_color(2, raw);
-    CHECK(memcmp(c, raw, 3) != 0, "colore linea: catena attenuata");
+    CHECK(memcmp(c, raw, 3) != 0,
+          "colore linea: catena distinta dalla palette delle corsie");
     CHECK(memcmp(c, m, 3) != 0, "colore linea: merge distinto dalla catena");
     CHECK(memcmp(c, a, 3) != 0,
           "colore linea: relazione ambigua distinta dalla catena");
@@ -438,7 +446,7 @@ static void free_all(GitData *data, GraphConfig *cfg, History *hist,
     gitdata_free(data);
 }
 
-/* ---- etichette ------------------------------------------------------------ */
+/* ---- blocchi dei branch ed etichette dei tag ------------------------------- */
 
 /* Il testo contiene `name` come nome a se' stante (separatore ", ")? */
 static bool text_has_token(const char *text, const char *name)
@@ -463,30 +471,95 @@ static int cmp_size(const void *pa, const void *pb)
     return a < b ? -1 : (a > b ? 1 : 0);
 }
 
-/* Numero di gruppi attesi: una etichetta per (commit puntato, tipo) con almeno
- * un riferimento nel log. */
-static size_t expected_label_groups(const GitData *data, const History *hist,
-                                    const Layout *lay)
+static size_t find_message_commit(const GitData *data, const char *prefix)
 {
-    size_t cap = (hist ? hist->branch_count : 0) +
-                 (data ? data->ref_count : 0);
+    size_t len = strlen(prefix);
+    for (size_t ci = 0; ci < data->commit_count; ci++)
+        if (strncmp(data->commits[ci].message, prefix, len) == 0)
+            return ci;
+    return NO_IDX;
+}
+
+/* Il piu' vecchio commit posseduto dal branch `bi` (NO_IDX se non ne possiede
+ * o non ne ha di visibili); `owns` dice se possiede almeno un commit. */
+static size_t branch_oldest_owned(const Layout *lay, size_t bi, bool *owns)
+{
+    size_t best = NO_IDX;
+    *owns = false;
+    for (size_t ci = 0; ci < lay->commit_count; ci++) {
+        if (lay->commits[ci].owner != bi)
+            continue;
+        *owns = true;
+        if (best == NO_IDX || ci > best)
+            best = ci;
+    }
+    return best;
+}
+
+/* Commit atteso per il blocco del branch `bi`: il piu' vecchio commit
+ * posseduto dal ramo; un riferimento senza commit propri usa il primo commit
+ * solo di un branch con la stessa punta (alias specchio), altrimenti resta
+ * sulla propria punta. Ritorna NO_IDX se la punta e' fuori dal log. */
+static size_t expected_branch_anchor(const Layout *lay, const History *hist,
+                                     size_t bi)
+{
+    size_t tip_row = lay->nodes[bi].row;
+    if (tip_row == NO_IDX || tip_row >= lay->rows)
+        return NO_IDX;
+    bool owns = false;
+    size_t best = branch_oldest_owned(lay, bi, &owns);
+    if (owns)
+        return best != NO_IDX ? best : tip_row;
+    size_t tip = hist->branches[bi].tip_pos;
+    if (tip != NO_IDX && tip < lay->commit_count) {
+        for (size_t j = 0; j < hist->branch_count; j++) {
+            if (j == bi || hist->branches[j].tip_pos != tip)
+                continue;
+            bool jowns = false;
+            size_t jbest = branch_oldest_owned(lay, j, &jowns);
+            if (jowns && jbest != NO_IDX)
+                return jbest;
+        }
+    }
+    return tip_row;
+}
+
+/* Numero di blocchi attesi: uno per commit di partenza di almeno un branch
+ * visibile. I branch sullo stesso commit condividono un solo riquadro. */
+static size_t expected_branch_blocks(const History *hist, const Layout *lay)
+{
+    size_t cap = hist ? hist->branch_count : 0;
     size_t *keys = xmalloc((cap ? cap : 1) * sizeof(size_t));
     size_t n = 0;
-    for (size_t i = 0; i < hist->branch_count; i++) {
-        size_t row = lay->nodes[i].row;
-        if (row == NO_IDX || row >= lay->rows)
+    for (size_t i = 0; hist && i < hist->branch_count; i++) {
+        size_t anchor = expected_branch_anchor(lay, hist, i);
+        if (anchor == NO_IDX)
             continue;
-        keys[n++] = row * 2 + RENDER_LABEL_BRANCH;
+        keys[n++] = anchor;
     }
-    if (data) {
-        for (size_t i = 0; i < data->ref_count; i++) {
-            if (data->refs[i].kind != REF_TAG)
-                continue;
-            size_t ci = gitdata_find_commit(data, data->refs[i].target);
-            if (ci == NO_IDX || ci >= lay->rows)
-                continue;
-            keys[n++] = ci * 2 + RENDER_LABEL_TAG;
-        }
+    qsort(keys, n, sizeof(size_t), cmp_size);
+    size_t blocks = 0;
+    for (size_t i = 0; i < n; i++)
+        if (i == 0 || keys[i] != keys[i - 1])
+            blocks++;
+    free(keys);
+    return blocks;
+}
+
+/* Numero di etichette attese: una per commit puntato da almeno un tag nel
+ * log. I tag sullo stesso commit condividono una sola etichetta. */
+static size_t expected_tag_groups(const GitData *data, const Layout *lay)
+{
+    size_t cap = data ? data->ref_count : 0;
+    size_t *keys = xmalloc((cap ? cap : 1) * sizeof(size_t));
+    size_t n = 0;
+    for (size_t i = 0; data && i < data->ref_count; i++) {
+        if (data->refs[i].kind != REF_TAG)
+            continue;
+        size_t ci = gitdata_find_commit(data, data->refs[i].target);
+        if (ci == NO_IDX || ci >= lay->commit_count)
+            continue;
+        keys[n++] = ci;
     }
     qsort(keys, n, sizeof(size_t), cmp_size);
     size_t groups = 0;
@@ -497,26 +570,6 @@ static size_t expected_label_groups(const GitData *data, const History *hist,
     return groups;
 }
 
-/* Rettangolo nominale di una etichetta: una riga di altezza per slot. Con lo
- * slot crescente due etichette dello stesso commit non si sovrappongono. */
-static void label_rect(const RenderAnchor *a, double *x0, double *y0, double *x1,
-                       double *y1)
-{
-    *x0 = a->p.x;
-    *y0 = a->p.y + (double)a->slot;
-    *x1 = a->p.x + 1.0;
-    *y1 = *y0 + 1.0;
-}
-
-static bool rects_overlap(const RenderAnchor *a, const RenderAnchor *b)
-{
-    double ax0, ay0, ax1, ay1, bx0, by0, bx1, by1;
-    label_rect(a, &ax0, &ay0, &ax1, &ay1);
-    label_rect(b, &bx0, &by0, &bx1, &by1);
-    return ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1;
-}
-
-/* Rettangolo reale (testo + padding) usato dal disegnatore e dall'hit-test. */
 static bool actual_rects_overlap(const RenderAnchor *a, const RenderAnchor *b)
 {
     double ax0, ay0, ax1, ay1, bx0, by0, bx1, by1;
@@ -525,16 +578,152 @@ static bool actual_rects_overlap(const RenderAnchor *a, const RenderAnchor *b)
     return ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1;
 }
 
-/* ---- collisioni fra etichette di commit vicini ----------------------------- */
+static bool rect_coords_overlap(double ax0, double ay0, double ax1, double ay1,
+                                double bx0, double by0, double bx1, double by1)
+{
+    return ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1;
+}
+
+static bool anchor_overlaps_block(const RenderAnchor *a,
+                                  const RenderBranchBlock *b)
+{
+    double ax0, ay0, ax1, ay1, bx0, by0, bx1, by1;
+    render_label_rect(a, &ax0, &ay0, &ax1, &ay1);
+    render_block_rect(b, &bx0, &by0, &bx1, &by1);
+    return rect_coords_overlap(ax0, ay0, ax1, ay1, bx0, by0, bx1, by1);
+}
+
+static bool blocks_overlap(const RenderBranchBlock *a,
+                           const RenderBranchBlock *b)
+{
+    double ax0, ay0, ax1, ay1, bx0, by0, bx1, by1;
+    render_block_rect(a, &ax0, &ay0, &ax1, &ay1);
+    render_block_rect(b, &bx0, &by0, &bx1, &by1);
+    return rect_coords_overlap(ax0, ay0, ax1, ay1, bx0, by0, bx1, by1);
+}
+
+/* Gruppo con due locali e un remoto sulla stessa punta: il rappresentante e'
+ * il locale HEAD anche se il nome viene dopo in ordine alfabetico; il testo
+ * del blocco lo mette per primo, cosi' l'abbreviazione non lo nasconde. Il
+ * filtro dei soli locali toglie il remoto dal gruppo. */
+static void test_head_representative(void)
+{
+    static const char *const hash = "4444444444444444444444444444444444444444";
+    GitCommit commits[1];
+    memset(commits, 0, sizeof commits);
+    commits[0].hash = (char *)hash;
+    commits[0].message = (char *)"M";
+    StrMap *map = strmap_new();
+    strmap_put(map, hash, (void *)(uintptr_t)1);
+    GitData data;
+    memset(&data, 0, sizeof data);
+    data.commits = commits;
+    data.commit_count = 1;
+    data.by_hash = map;
+
+    static const char *const names[3] = { "feature", "main", "origin/main" };
+    BranchNode branches[3];
+    memset(branches, 0, sizeof branches);
+    for (size_t i = 0; i < 3; i++) {
+        branches[i].name = (char *)names[i];
+        branches[i].tip_pos = 0;
+        branches[i].is_head = (i == 1);
+        branches[i].is_remote = (i == 2);
+    }
+    History hist;
+    memset(&hist, 0, sizeof hist);
+    hist.branches = branches;
+    hist.branch_count = 3;
+
+    LayoutCommit cells[1];
+    memset(cells, 0, sizeof cells);
+    cells[0].commit = 0;
+    cells[0].row = 0;
+    cells[0].lane = 0;
+    cells[0].owner = 0; /* feature possiede il commit; main ne eredita la punta */
+    LayoutNode nodes[3];
+    memset(nodes, 0, sizeof nodes);
+    for (size_t i = 0; i < 3; i++) {
+        nodes[i].branch = i;
+        nodes[i].row = 0;
+        nodes[i].lane = 0;
+        nodes[i].label_of = NO_IDX;
+    }
+    Layout lay;
+    memset(&lay, 0, sizeof lay);
+    lay.nodes = nodes;
+    lay.node_count = 3;
+    lay.commits = cells;
+    lay.commit_count = 1;
+    lay.rows = 1;
+    lay.lanes = 1;
+
+    Render sc;
+    render_build(&sc, &data, &hist, &lay, NULL);
+    CHECK(sc.block_count == 1 && sc.anchor_count == 0,
+          "gruppo HEAD: attesi 1 blocco e 0 tag, ottenuti %zu e %zu",
+          sc.block_count, sc.anchor_count);
+    if (sc.block_count == 1) {
+        const RenderBranchBlock *b = &sc.blocks[0];
+        CHECK(b->branch == 1,
+              "gruppo HEAD: rappresentante atteso main, ottenuto %zu",
+              b->branch);
+        CHECK(b->is_head && b->has_local && b->has_remote &&
+                  b->branch_count == 3 && render_block_has_branch(b, 0) &&
+                  render_block_has_branch(b, 1) &&
+                  render_block_has_branch(b, 2),
+              "gruppo HEAD: contenuto del blocco errato");
+        CHECK(strcmp(b->text, "main, feature, origin/main") == 0,
+              "gruppo HEAD: il rappresentante non e' per primo ('%s')",
+              b->text);
+        double x0, y0, x1, y1;
+        render_block_rect(b, &x0, &y0, &x1, &y1);
+        CHECK(b->w == RENDER_CARD_W && b->h == RENDER_CARD_H,
+              "gruppo HEAD: il blocco non ha le misure fisse della card");
+        CHECK(sc.rows == 2 && b->row == 0 &&
+                  b->p.y == (double)b->row + RENDER_BLOCK_DY,
+              "gruppo HEAD: il blocco non occupa una riga propria sotto il "
+              "commit");
+        CHECK(y0 > 0.5 && y1 < 1.5,
+              "gruppo HEAD: il blocco nominale esce dalla propria riga");
+        CHECK(sc.extent_x >= x1 - 1e-9 && sc.extent_y >= y1 - 1e-9,
+              "gruppo HEAD: extent non copre il blocco");
+    }
+    render_free(&sc);
+
+    RenderFilter f = { NULL, RENDER_F_HIDE_REMOTES };
+    render_build(&sc, &data, &hist, &lay, &f);
+    CHECK(sc.block_count == 1 && sc.anchor_count == 0,
+          "gruppo locale: attesi 1 blocco e 0 tag, ottenuti %zu e %zu",
+          sc.block_count, sc.anchor_count);
+    if (sc.block_count == 1) {
+        const RenderBranchBlock *b = &sc.blocks[0];
+        CHECK(b->branch == 1 && b->is_head && b->has_local &&
+                  !b->has_remote && b->branch_count == 2 &&
+                  render_block_has_branch(b, 0) &&
+                  render_block_has_branch(b, 1) &&
+                  !render_block_has_branch(b, 2),
+              "gruppo locale: il remoto non e' uscito o il rappresentante e' "
+              "cambiato");
+        CHECK(strcmp(b->text, "main, feature") == 0,
+              "gruppo locale: testo del blocco errato ('%s')", b->text);
+    }
+    render_free(&sc);
+    strmap_free(map);
+}
+
+/* ---- collisioni fra blocchi branch ed etichette tag ----------------------- */
 
 static void test_label_collisions(void)
 {
-    static const char *const hashes[4] = {
+    static const char *const hashes[5] = {
         "0000000000000000000000000000000000000000",
         "1111111111111111111111111111111111111111",
         "2222222222222222222222222222222222222222",
         "3333333333333333333333333333333333333333",
+        "4444444444444444444444444444444444444444",
     };
+    static const size_t tag_commits[3] = { 0, 3, 4 };
     static const char *const names[3] = {
         "feature/very-long-branch-name-alpha",
         "release/another-long-branch-beta",
@@ -545,9 +734,9 @@ static void test_label_collisions(void)
         "v1.1-second-long-tag-name",
         "v1.2-third-long-tag-name",
     };
-    GitCommit commits[4];
+    GitCommit commits[5];
     memset(commits, 0, sizeof commits);
-    for (size_t i = 0; i < 4; i++) {
+    for (size_t i = 0; i < 5; i++) {
         commits[i].hash = (char *)hashes[i];
         commits[i].message = (char *)"m";
     }
@@ -555,16 +744,16 @@ static void test_label_collisions(void)
     memset(refs, 0, sizeof refs);
     for (size_t i = 0; i < 3; i++) {
         refs[i].name = (char *)tags[i];
-        refs[i].target = (char *)hashes[i];
+        refs[i].target = (char *)hashes[tag_commits[i]];
         refs[i].kind = REF_TAG;
     }
     StrMap *map = strmap_new();
-    for (size_t i = 0; i < 4; i++)
+    for (size_t i = 0; i < 5; i++)
         strmap_put(map, hashes[i], (void *)(uintptr_t)(i + 1));
     GitData data;
     memset(&data, 0, sizeof data);
     data.commits = commits;
-    data.commit_count = 4;
+    data.commit_count = 5;
     data.refs = refs;
     data.ref_count = 3;
     data.by_hash = map;
@@ -573,6 +762,7 @@ static void test_label_collisions(void)
     memset(branches, 0, sizeof branches);
     for (size_t i = 0; i < 3; i++) {
         branches[i].name = (char *)names[i];
+        branches[i].tip_pos = i;
         /* HEAD non e' il primo branch in ordine alfabetico: il rappresentante
          * del gruppo deve comunque preferirlo */
         branches[i].is_head = (i == 1);
@@ -583,13 +773,13 @@ static void test_label_collisions(void)
     hist.branches = branches;
     hist.branch_count = 3;
 
-    LayoutCommit cells[4];
+    LayoutCommit cells[5];
     memset(cells, 0, sizeof cells);
-    for (size_t i = 0; i < 4; i++) {
+    for (size_t i = 0; i < 5; i++) {
         cells[i].commit = i;
         cells[i].row = i;
         cells[i].lane = 0; /* stessa corsia: collisione orizzontale certa */
-        cells[i].owner = 0;
+        cells[i].owner = i < 3 ? i : NO_IDX;
     }
     LayoutNode nodes[3];
     memset(nodes, 0, sizeof nodes);
@@ -604,57 +794,95 @@ static void test_label_collisions(void)
     lay.nodes = nodes;
     lay.node_count = 3;
     lay.commits = cells;
-    lay.commit_count = 4;
-    lay.rows = 4;
+    lay.commit_count = 5;
+    lay.rows = 5;
     lay.lanes = 1;
 
     Render sc;
     render_build(&sc, &data, &hist, &lay, NULL);
-    CHECK(sc.anchor_count == 6,
-          "collisioni: attese 6 etichette (branch+tag per 3 commit), ottenute %zu",
-          sc.anchor_count);
+    CHECK(sc.block_count == 3,
+          "collisioni: attesi 3 blocchi branch (primo commit per ramo), "
+          "ottenuti %zu",
+          sc.block_count);
+    CHECK(sc.anchor_count == 3,
+          "collisioni: attese 3 etichette tag, ottenute %zu", sc.anchor_count);
+    CHECK(sc.rows == 8,
+          "collisioni: attese 8 righe (5 commit + 3 nodi branch), ottenute %zu",
+          sc.rows);
     CHECK(sc.extent_x > 0.0, "collisioni: extent orizzontale calcolato");
+    for (size_t i = 0; i < sc.block_count; i++) {
+        const RenderBranchBlock *b = &sc.blocks[i];
+        CHECK(b->branch_count >= 1 && b->branches != NULL,
+              "collisioni: branch del blocco non registrati");
+        CHECK(render_block_has_branch(b, b->branch),
+              "collisioni: il rappresentante non appartiene al blocco");
+        double want_row = 2.0 * (double)b->commit;
+        CHECK(b->commit < 3 && (double)b->row == want_row &&
+                  b->p.x == 0.0 &&
+                  b->p.y == (double)b->row + RENDER_BLOCK_DY,
+              "collisioni: blocco branch non in riga propria sotto il commit");
+    }
     for (size_t i = 0; i < sc.anchor_count; i++) {
         const RenderAnchor *a = &sc.anchors[i];
-        if (a->kind == RENDER_LABEL_BRANCH) {
-            CHECK(a->branch_count >= 1 && a->branches != NULL,
-                  "collisioni: branch del gruppo non registrati");
-            CHECK(render_anchor_has_branch(a, a->branch),
-                  "collisioni: il rappresentante non appartiene al gruppo");
-            if (a->commit == 1)
-                CHECK(a->branch == 1,
-                      "collisioni: il rappresentante non preferisce HEAD");
-        } else {
-            CHECK(a->branch_count == 0 && a->branches == NULL &&
-                      !render_anchor_has_branch(a, 0),
-                  "collisioni: un tag non deve contenere branch");
-        }
+        double want_row = a->commit == 0 ? 0.0 : (double)a->commit + 3.0;
+        CHECK(a->kind == RENDER_LABEL_TAG &&
+                  (a->commit == 0 || a->commit == 3 || a->commit == 4) &&
+                  (double)a->row == want_row && a->p.x == 0.0 &&
+                  a->p.y == (double)a->row,
+              "collisioni: etichetta tag non ancorata al commit puntato");
     }
 
-    /* branch e tag sullo stesso commit sono impilati, il branch sopra il tag */
+    /* card tutte uguali (come il disegnatore): 134px = 0.67 corsie di
+     * larghezza, 24px = 24/56 di riga di altezza. Ogni blocco occupa una riga
+     * propria sotto il commit, senza toccarne la card ne' uscire dalla propria
+     * riga. */
+    const double commit_half = RENDER_CARD_H / 2.0;
+    for (size_t i = 0; i < sc.block_count; i++) {
+        const RenderBranchBlock *b = &sc.blocks[i];
+        double x0, y0, x1, y1;
+        CHECK(b->w == RENDER_CARD_W && b->h == RENDER_CARD_H,
+              "collisioni: il blocco %zu non ha le misure fisse della card", i);
+        render_block_rect(b, &x0, &y0, &x1, &y1);
+        CHECK(fabs((x1 - x0) - RENDER_CARD_W) < 1e-12 &&
+                  fabs((y1 - y0) - RENDER_CARD_H) < 1e-12,
+              "collisioni: rettangolo del blocco %zu di misura diversa", i);
+        CHECK(y0 > (double)b->row + commit_half && y0 > b->p.y - 0.5 &&
+                  y1 < b->p.y + 0.5,
+              "collisioni: blocco branch fuori dalla propria riga sotto il "
+              "commit");
+        CHECK(sc.extent_x >= x1 - 1e-9 && sc.extent_y >= y1 - 1e-9,
+              "collisioni: extent non copre il blocco %zu", i);
+    }
     for (size_t i = 0; i < sc.anchor_count; i++) {
         const RenderAnchor *a = &sc.anchors[i];
-        if (a->kind != RENDER_LABEL_BRANCH)
-            continue;
-        bool saw_tag = false;
-        for (size_t j = 0; j < sc.anchor_count; j++) {
-            const RenderAnchor *b = &sc.anchors[j];
-            if (b->commit != a->commit || b->kind != RENDER_LABEL_TAG)
-                continue;
-            saw_tag = true;
-            CHECK(b->slot > a->slot,
-                  "collisioni: il tag non e' sotto il branch sullo stesso commit");
-            CHECK(!actual_rects_overlap(a, b),
-                  "collisioni: branch e tag si sovrappongono sullo stesso commit");
-        }
-        CHECK(saw_tag, "collisioni: tag mancante sullo stesso commit del branch");
+        CHECK(a->w == RENDER_CARD_W && a->h == RENDER_LABEL_H,
+               "collisioni: il tag %zu non ha le misure attese", i);
+        double x0, y0, x1, y1;
+        render_label_rect(a, &x0, &y0, &x1, &y1);
+        CHECK(fabs((x1 - x0) - RENDER_CARD_W) < 1e-12 &&
+                   fabs((y1 - y0) - RENDER_LABEL_H) < 1e-12,
+               "collisioni: rettangolo del tag %zu di misura diversa", i);
     }
+    for (size_t i = 0; i < sc.block_count; i++)
+        for (size_t j = i + 1; j < sc.block_count; j++)
+            CHECK(!blocks_overlap(&sc.blocks[i], &sc.blocks[j]),
+                  "collisioni: blocchi branch sovrapposti");
+
+    /* gia' con le misure nominali (prima del font) i tag non toccano i
+     * blocchi-branch delle righe vicine */
+    bool nominal_cross = false;
+    for (size_t i = 0; i < sc.anchor_count && !nominal_cross; i++)
+        for (size_t j = 0; j < sc.block_count && !nominal_cross; j++)
+            if (anchor_overlaps_block(&sc.anchors[i], &sc.blocks[j]))
+                nominal_cross = true;
+    CHECK(!nominal_cross,
+          "collisioni: tag e blocco sovrapposti gia' con misure nominali");
 
     /* simula le misure reali del font (piu' larghe e alte del nominale) */
     for (size_t i = 0; i < sc.anchor_count; i++) {
         RenderAnchor *a = &sc.anchors[i];
         a->w = 0.45 + 0.42 * (double)strlen(a->text);
-        a->h = 0.95;
+        a->h = 1.05;
     }
     render_relayout_labels(&sc);
 
@@ -663,13 +891,22 @@ static void test_label_collisions(void)
         for (size_t j = i + 1; j < sc.anchor_count && !overlaps; j++)
             if (actual_rects_overlap(&sc.anchors[i], &sc.anchors[j]))
                 overlaps = true;
-    CHECK(!overlaps, "collisioni: etichette di commit vicini sovrapposte");
+    CHECK(!overlaps, "collisioni: etichette tag di commit vicini sovrapposte");
 
-    /* i commit vicini sulla stessa corsia devono essere stati spostati */
+    bool cross_overlap = false;
+    for (size_t i = 0; i < sc.anchor_count && !cross_overlap; i++)
+        for (size_t j = 0; j < sc.block_count && !cross_overlap; j++)
+            if (anchor_overlaps_block(&sc.anchors[i], &sc.blocks[j]))
+                cross_overlap = true;
+    CHECK(!cross_overlap,
+          "collisioni: un'etichetta di tag tocca un blocco branch");
+
+    /* le etichette tag dei commit vicini sulla stessa corsia devono essere
+     * state spostate (commit 3 e 4 sono consecutivi senza blocchi in mezzo) */
     bool moved = false;
     for (size_t i = 0; i < sc.anchor_count; i++) {
         const RenderAnchor *a = &sc.anchors[i];
-        if (a->commit == 1 && a->kind == RENDER_LABEL_BRANCH && a->slot > 0)
+        if (a->commit == 4 && a->slot > 0.0)
             moved = true;
     }
     CHECK(moved, "collisioni: etichetta del commit vicino non spostata");
@@ -679,18 +916,28 @@ static void test_label_collisions(void)
     for (size_t i = 0; i < sc.anchor_count; i++) {
         double x0, y0, x1, y1;
         render_label_rect(&sc.anchors[i], &x0, &y0, &x1, &y1);
-        CHECK(sc.anchors[i].slot >= -(int)sc.anchors[i].p.y,
+        CHECK((double)sc.anchors[i].slot >= -(double)sc.anchors[i].p.y,
               "collisioni: etichetta %zu sopra la riga 0", i);
         CHECK(render_label_at(&sc, (x0 + x1) / 2.0, (y0 + y1) / 2.0) == i,
               "collisioni: hit-test incoerente per l'etichetta %zu", i);
         CHECK(sc.extent_x >= x1 - 1e-9 && sc.extent_y >= y1 - 1e-9,
               "collisioni: extent non copre l'etichetta %zu", i);
     }
+    for (size_t i = 0; i < sc.block_count; i++) {
+        double x0, y0, x1, y1;
+        render_block_rect(&sc.blocks[i], &x0, &y0, &x1, &y1);
+        CHECK(render_block_at(&sc, (x0 + x1) / 2.0, (y0 + y1) / 2.0) == i,
+              "collisioni: hit-test incoerente per il blocco %zu", i);
+        CHECK(render_block_at(&sc, x0 - 0.01, (y0 + y1) / 2.0) == NO_IDX,
+              "collisioni: blocco %zu colpito fuori dal rettangolo", i);
+    }
     CHECK(render_label_at(&sc, -5.0, -5.0) == NO_IDX,
           "collisioni: hit-test fuori dalle etichette");
+    CHECK(render_block_at(&sc, -5.0, -5.0) == NO_IDX,
+          "collisioni: hit-test fuori dai blocchi");
 
     /* il ricalcolo e' deterministico (stessi slot a parita' di misure) */
-    int slots[6];
+    double slots[6];
     for (size_t i = 0; i < sc.anchor_count && i < 6; i++)
         slots[i] = sc.anchors[i].slot;
     render_relayout_labels(&sc);
@@ -699,14 +946,59 @@ static void test_label_collisions(void)
         same = same && slots[i] == sc.anchors[i].slot;
     CHECK(same, "collisioni: secondo ricalcolo diverso");
 
+    render_place_row_labels(&sc);
+    for (size_t i = 0; i < sc.anchor_count; i++) {
+        const RenderAnchor *a = &sc.anchors[i];
+        double x0, y0, x1, y1;
+        render_label_rect(a, &x0, &y0, &x1, &y1);
+        CHECK(y0 > a->p.y - 1.0 + RENDER_CARD_H / 2.0 && y1 < a->p.y,
+              "grafica a riquadri: tag troppo vicino alla card precedente o all'asse");
+        CHECK(fabs((x0 - a->p.x) * 200.0 - 82.0) < 1e-9 &&
+                  fabs(((y0 + y1) / 2.0 - a->p.y) * RENDER_ROW_PX + 28.0) < 1e-9 &&
+                  fabs((y1 - y0) * RENDER_ROW_PX - 24.0) < 1e-9,
+              "grafica a riquadri: posizione o altezza del tag errata");
+        CHECK(render_label_at(&sc, (x0 + x1) / 2.0, (y0 + y1) / 2.0) == i,
+              "grafica a riquadri: hit-test etichetta");
+        CHECK(sc.extent_x >= x1 && sc.extent_y >= y1,
+              "grafica a riquadri: extent etichetta");
+        for (size_t j = 0; j < i; j++)
+            CHECK(!actual_rects_overlap(a, &sc.anchors[j]),
+                  "grafica a riquadri: etichette sovrapposte");
+    }
+    for (size_t i = 0; i < sc.block_count; i++) {
+        const RenderBranchBlock *b = &sc.blocks[i];
+        double x0, y0, x1, y1;
+        render_block_rect(b, &x0, &y0, &x1, &y1);
+        CHECK(b->w == RENDER_CARD_W && b->h == RENDER_CARD_H,
+              "grafica a riquadri: blocco di misura diversa dalle card");
+        CHECK(y0 > (double)b->row + RENDER_CARD_H / 2.0 && y0 > b->p.y - 0.5 &&
+                  y1 < b->p.y + 0.5,
+              "grafica a riquadri: blocco fuori dalla propria riga sotto il "
+              "commit");
+        CHECK(render_block_at(&sc, (x0 + x1) / 2.0, (y0 + y1) / 2.0) == i,
+              "grafica a riquadri: hit-test blocco");
+        CHECK(sc.extent_x >= x1 && sc.extent_y >= y1,
+              "grafica a riquadri: extent blocco");
+        for (size_t j = 0; j < sc.anchor_count; j++)
+            CHECK(!anchor_overlaps_block(&sc.anchors[j], b),
+                  "grafica a riquadri: tag e blocco sovrapposti");
+        for (size_t j = 0; j < i; j++)
+            CHECK(!blocks_overlap(b, &sc.blocks[j]),
+                  "grafica a riquadri: blocchi sovrapposti");
+    }
+    CHECK(render_commit_box_at(&sc, 0.32, 2.29, RENDER_CARD_W / 2.0,
+                               RENDER_CARD_H / 2.0) == 1,
+          "grafica a riquadri: angolo del rettangolo cliccabile");
+    CHECK(render_commit_box_at(&sc, 0.34, 2.0, RENDER_CARD_W / 2.0,
+                               RENDER_CARD_H / 2.0) == NO_IDX,
+          "grafica a riquadri: click fuori dal rettangolo");
+
     render_free(&sc);
     strmap_free(map);
 }
 
 /* ---- controlli comuni su una scena --------------------------------------- */
 
-/* Numero atteso di archi pieni: un arco per ogni arco tra commit con entrambe
- * le punte nel log. */
 /* Numero atteso di archi: uno per ogni arco tra commit con entrambe le punte
  * nel log. */
 static size_t expected_edges(const Layout *lay)
@@ -815,16 +1107,29 @@ static void check_scene(const char *repo, const char *tag)
     Render sc;
     render_build(&sc, &data, &hist, &lay, NULL);
 
-    /* punti: uno per commit, alla sua cella */
+    /* punti: uno per commit, alla sua corsia e con le righe slittate dai
+     * blocchi-branch inseriti nel grafo */
     CHECK(sc.dot_count == lay.commit_count, "%s: punti == commit (%zu vs %zu)",
           tag, sc.dot_count, lay.commit_count);
     CHECK(sc.lane_count == lay.lanes, "%s: corsie == layout", tag);
-    CHECK(sc.rows == lay.rows, "%s: righe == layout", tag);
+    size_t want_blocks = expected_branch_blocks(&hist, &lay);
+    CHECK(sc.rows == lay.rows + want_blocks,
+          "%s: righe == layout + blocchi branch (%zu vs %zu + %zu)", tag,
+          sc.rows, lay.rows, want_blocks);
     for (size_t ci = 0; ci < sc.dot_count; ci++) {
         const RenderDot *d = &sc.dots[ci];
         const LayoutCommit *cell = &lay.commits[ci];
-        if (d->lane != cell->lane || d->row != cell->row || d->commit != ci ||
-            !pt_eq(d->p, (double)cell->lane, (double)cell->row) ||
+        size_t extra = 0;
+        for (size_t bi = 0; bi < sc.block_count; bi++) {
+            size_t bc = sc.blocks[bi].commit;
+            if (bc < lay.commit_count &&
+                lay.commits[bc].row < cell->row)
+                extra++;
+        }
+        size_t want_row = cell->row + extra;
+        if (d->lane != cell->lane || d->row != want_row ||
+            d->commit != ci ||
+            !pt_eq(d->p, (double)cell->lane, (double)want_row) ||
             d->anon != (cell->owner == NO_IDX)) {
             CHECK(false, "%s: punto %zu non coerente con la cella", tag, ci);
             break;
@@ -844,42 +1149,80 @@ static void check_scene(const char *repo, const char *tag)
           "%s: diramazioni tratteggiate: attese %zu, ottenute %zu", tag,
           expected_dashed(&lay, &hist), dashed);
 
-    /* etichette: un gruppo per (commit puntato, tipo), alla corsia del commit */
-    CHECK(sc.anchor_count == expected_label_groups(&data, &hist, &lay),
-          "%s: etichette: attese %zu, ottenute %zu", tag,
-          expected_label_groups(&data, &hist, &lay), sc.anchor_count);
-    for (size_t i = 0; i < sc.anchor_count; i++) {
-        const RenderAnchor *a = &sc.anchors[i];
-        if (!a->text || !a->text[0] || a->row == NO_IDX || a->row >= lay.rows ||
-            a->commit != a->row || a->p.x != (double)lay.commits[a->row].lane ||
-            a->p.y != (double)a->row ||
-            (a->kind != RENDER_LABEL_BRANCH && a->kind != RENDER_LABEL_TAG)) {
-            CHECK(false, "%s: etichetta %zu non coerente col commit puntato", tag,
-                  i);
-            break;
+    /* blocchi branch: uno per commit di partenza, centrato sulla corsia del
+     * commit e in una riga propria sotto di esso (RENDER_BLOCK_DY) */
+    CHECK(sc.block_count == want_blocks,
+          "%s: blocchi branch: attesi %zu, ottenuti %zu", tag, want_blocks,
+          sc.block_count);
+    for (size_t i = 0; i < sc.block_count; i++) {
+        const RenderBranchBlock *b = &sc.blocks[i];
+        const RenderDot *base = NULL;
+        for (size_t ci = 0; ci < sc.dot_count && !base; ci++)
+            if (sc.dots[ci].commit == b->commit)
+                base = &sc.dots[ci];
+        bool ok = b->text && b->text[0] && b->row != NO_IDX &&
+                  b->row < sc.rows && b->commit != NO_IDX && base != NULL &&
+                  b->row == base->row &&
+                  b->p.x == base->p.x &&
+                  b->p.y == (double)b->row + RENDER_BLOCK_DY &&
+                  b->w == RENDER_CARD_W && b->h == RENDER_CARD_H &&
+                  b->branch_count >= 1 && b->branches != NULL &&
+                  b->branch != NO_IDX && b->branch < hist.branch_count &&
+                  render_block_has_branch(b, b->branch);
+        if (ok) {
+            for (size_t k = 0; k < b->branch_count; k++)
+                if (b->branches[k] >= hist.branch_count)
+                    ok = false;
         }
-        /* nessuna sovrapposizione fra etichette dello stesso commit */
-        bool overlap = false;
-        for (size_t j = i + 1; j < sc.anchor_count && !overlap; j++)
-            if (sc.anchors[j].commit == a->commit &&
-                rects_overlap(a, &sc.anchors[j]))
-                overlap = true;
-        if (overlap) {
-            CHECK(false, "%s: etichette %zu sovrapposte sullo stesso commit",
+        if (!ok) {
+            CHECK(false, "%s: blocco branch %zu non coerente col primo commit",
                   tag, i);
             break;
         }
     }
-    /* nessuna sovrapposizione nemmeno fra commit diversi vicini, usando il
-     * rettangolo reale (testo + padding), e extent di scorrimento sufficiente
-     * a raggiungere tutte le etichette e l'ultima riga/corsia */
+    /* etichette tag: una per commit puntato, alla corsia e riga del commit */
+    CHECK(sc.anchor_count == expected_tag_groups(&data, &lay),
+          "%s: etichette tag: attese %zu, ottenute %zu", tag,
+          expected_tag_groups(&data, &lay), sc.anchor_count);
+    for (size_t i = 0; i < sc.anchor_count; i++) {
+        const RenderAnchor *a = &sc.anchors[i];
+        const RenderDot *base = NULL;
+        for (size_t ci = 0; ci < sc.dot_count && !base; ci++)
+            if (sc.dots[ci].commit == a->commit)
+                base = &sc.dots[ci];
+        if (!a->text || !a->text[0] || a->row == NO_IDX ||
+            a->row >= sc.rows || base == NULL || a->row != base->row ||
+            a->p.x != base->p.x || a->p.y != (double)a->row ||
+            a->w != RENDER_CARD_W || a->h != RENDER_LABEL_H ||
+            a->kind != RENDER_LABEL_TAG) {
+            CHECK(false, "%s: etichetta tag %zu non coerente col commit puntato",
+                  tag, i);
+            break;
+        }
+    }
+    /* nessuna sovrapposizione fra etichette tag, ne' fra blocchi, e extent di
+     * scorrimento sufficiente a raggiungere tutto e l'ultima riga/corsia */
     {
         bool global_overlap = false;
         for (size_t i = 0; i < sc.anchor_count && !global_overlap; i++)
             for (size_t j = i + 1; j < sc.anchor_count && !global_overlap; j++)
                 if (actual_rects_overlap(&sc.anchors[i], &sc.anchors[j]))
                     global_overlap = true;
-        CHECK(!global_overlap, "%s: etichette di commit vicini sovrapposte", tag);
+        CHECK(!global_overlap, "%s: etichette tag di commit vicini sovrapposte",
+              tag);
+        bool block_overlap = false;
+        for (size_t i = 0; i < sc.block_count && !block_overlap; i++)
+            for (size_t j = i + 1; j < sc.block_count && !block_overlap; j++)
+                if (blocks_overlap(&sc.blocks[i], &sc.blocks[j]))
+                    block_overlap = true;
+        CHECK(!block_overlap, "%s: blocchi branch sovrapposti", tag);
+        bool label_block_overlap = false;
+        for (size_t i = 0; i < sc.anchor_count && !label_block_overlap; i++)
+            for (size_t j = 0; j < sc.block_count && !label_block_overlap; j++)
+                if (anchor_overlaps_block(&sc.anchors[i], &sc.blocks[j]))
+                    label_block_overlap = true;
+        CHECK(!label_block_overlap,
+              "%s: etichette tag e blocchi branch sovrapposti", tag);
         CHECK(sc.extent_x >= (sc.lane_count > 0
                                   ? (double)(sc.lane_count - 1)
                                   : 0.0) - 1e-9,
@@ -893,21 +1236,29 @@ static void check_scene(const char *repo, const char *tag)
             (void)x0;
             (void)y0;
             CHECK(sc.extent_x >= x1 - 1e-9 && sc.extent_y >= y1 - 1e-9,
-                  "%s: extent non copre l'etichetta %zu", tag, i);
+                  "%s: extent non copre l'etichetta tag %zu", tag, i);
+        }
+        for (size_t i = 0; i < sc.block_count; i++) {
+            double x0, y0, x1, y1;
+            render_block_rect(&sc.blocks[i], &x0, &y0, &x1, &y1);
+            (void)x0;
+            (void)y0;
+            CHECK(sc.extent_x >= x1 - 1e-9 && sc.extent_y >= y1 - 1e-9,
+                  "%s: extent non copre il blocco branch %zu", tag, i);
         }
     }
-    /* copertura: ogni branch e ogni tag con punta nel log compare in
-     * un'etichetta del tipo giusto */
+    /* copertura: ogni branch e ogni tag con punta nel log compare nel tipo
+     * giusto; il branch e' un blocco al suo primo commit, il tag un'etichetta
+     * al commit puntato */
     for (size_t i = 0; i < hist.branch_count; i++) {
-        size_t row = lay.nodes[i].row;
-        if (row == NO_IDX || row >= lay.rows)
+        size_t anchor = expected_branch_anchor(&lay, &hist, i);
+        if (anchor == NO_IDX)
             continue;
         bool found = false;
-        for (size_t j = 0; j < sc.anchor_count && !found; j++)
-            found = sc.anchors[j].kind == RENDER_LABEL_BRANCH &&
-                    sc.anchors[j].commit == row &&
-                    text_has_token(sc.anchors[j].text, hist.branches[i].name);
-        CHECK(found, "%s: branch '%s' senza etichetta", tag,
+        for (size_t j = 0; j < sc.block_count && !found; j++)
+            found = sc.blocks[j].commit == anchor &&
+                    text_has_token(sc.blocks[j].text, hist.branches[i].name);
+        CHECK(found, "%s: branch '%s' senza blocco al primo commit", tag,
               hist.branches[i].name);
     }
     if (data.ref_count) {
@@ -930,7 +1281,8 @@ static void check_scene(const char *repo, const char *tag)
     Render sc2;
     render_build(&sc2, &data, &hist, &lay, NULL);
     CHECK(sc2.dot_count == sc.dot_count && sc2.line_count == sc.line_count &&
-              sc2.anchor_count == sc.anchor_count,
+              sc2.anchor_count == sc.anchor_count &&
+              sc2.block_count == sc.block_count,
           "%s: seconda costruzione: stesse lunghezze", tag);
     if (sc.dot_count == sc2.dot_count && sc.dot_count > 0)
         CHECK(memcmp(sc.dots, sc2.dots, sc.dot_count * sizeof(RenderDot)) == 0,
@@ -942,28 +1294,51 @@ static void check_scene(const char *repo, const char *tag)
         const RenderAnchor *a = &sc.anchors[i];
         const RenderAnchor *b = &sc2.anchors[i];
         if (a->row != b->row || a->commit != b->commit || a->slot != b->slot ||
-            a->kind != b->kind || a->is_head != b->is_head ||
-            a->has_remote != b->has_remote || a->p.x != b->p.x ||
-            a->p.y != b->p.y || strcmp(a->text, b->text) != 0) {
+            a->kind != b->kind || a->p.x != b->p.x || a->p.y != b->p.y ||
+            a->w != b->w || a->h != b->h || strcmp(a->text, b->text) != 0) {
             CHECK(false, "%s: etichetta %zu diversa fra due costruzioni", tag, i);
             break;
         }
         if (i + 1 == sc.anchor_count)
             CHECK(true, "%s: etichette identiche fra due costruzioni", tag);
     }
+    for (size_t i = 0; i < sc.block_count && i < sc2.block_count; i++) {
+        const RenderBranchBlock *a = &sc.blocks[i];
+        const RenderBranchBlock *b = &sc2.blocks[i];
+        bool ok = a->row == b->row && a->commit == b->commit &&
+                  a->p.x == b->p.x && a->p.y == b->p.y && a->w == b->w &&
+                  a->h == b->h && a->is_head == b->is_head &&
+                  a->has_remote == b->has_remote &&
+                  a->has_local == b->has_local && a->branch == b->branch &&
+                  a->branch_count == b->branch_count &&
+                  strcmp(a->text, b->text) == 0;
+        for (size_t k = 0; ok && k < a->branch_count; k++)
+            ok = a->branches[k] == b->branches[k];
+        if (!ok) {
+            CHECK(false, "%s: blocco branch %zu diverso fra due costruzioni",
+                  tag, i);
+            break;
+        }
+        if (i + 1 == sc.block_count)
+            CHECK(true, "%s: blocchi identici fra due costruzioni", tag);
+    }
     render_free(&sc2);
 
-    printf("%s: %zu righe, %zu corsie, %zu archi, %zu etichette\n", tag,
-           sc.rows, sc.lane_count, sc.line_count, sc.anchor_count);
+    printf("%s: %zu righe, %zu corsie, %zu archi, %zu blocchi, %zu tag\n", tag,
+           sc.rows, sc.lane_count, sc.line_count, sc.block_count,
+           sc.anchor_count);
     render_free(&sc);
     free_all(&data, &cfg, &hist, &lay);
 }
 
 /* ---- verifiche mirate sulle etichette del repository di prova ------------- */
 
-/* Il branch riallineato (fast-forward) punta a un commit di main: la sua
- * etichetta deve stare nella corsia del commit puntato; il locale e il suo
- * remoto sulla stessa punta si uniscono in una sola etichetta. */
+/* Verifica blocchi e tag nel repository di prova: main e branch1 partono dal
+ * loro primo commit; ff, pur puntando a un commit posseduto da main, resta
+ * sulla propria punta F1 perche' non ha un alias con la stessa punta e commit
+ * propri; un remoto sulla stessa punta del locale (origin/branch1,
+ * origin/feature-x) ne eredita il primo commit; un remoto indietro con punta
+ * diversa (origin/main) resta sulla propria punta. */
 static void test_real_labels(const char *repo)
 {
     GitData data;
@@ -975,51 +1350,141 @@ static void test_real_labels(const char *repo)
     Render sc;
     render_build(&sc, &data, &hist, &lay, NULL);
 
+    size_t ff_b = history_find_branch(&hist, "ff");
+    size_t main_b = history_find_branch(&hist, "main");
+    size_t b1_b = history_find_branch(&hist, "branch1");
+    size_t om_b = history_find_branch(&hist, "origin/main");
+    size_t ob1_b = history_find_branch(&hist, "origin/branch1");
+    size_t ofx_b = history_find_branch(&hist, "origin/feature-x");
+    size_t up_b = history_find_branch(&hist, "upstream/main");
+    size_t fx_b = history_find_branch(&hist, "feature/x");
+    CHECK(ff_b != NO_IDX && main_b != NO_IDX && b1_b != NO_IDX &&
+              om_b != NO_IDX && ob1_b != NO_IDX && ofx_b != NO_IDX &&
+              up_b != NO_IDX && fx_b != NO_IDX,
+          "blocchi branch: branch attesi assenti dal repository di prova");
+
+    size_t a_ci = find_message_commit(&data, "A:");
+    size_t f1_ci = find_message_commit(&data, "F1:");
+    size_t b1_ci = find_message_commit(&data, "B1:");
+    size_t fx1_ci = find_message_commit(&data, "FX1:");
+    size_t merge_rm1_ci =
+        find_message_commit(&data, "main: primo merge di rm");
+    CHECK(a_ci != NO_IDX && f1_ci != NO_IDX && b1_ci != NO_IDX &&
+              fx1_ci != NO_IDX && merge_rm1_ci != NO_IDX,
+          "blocchi branch: commit del repository di prova assenti");
+
+    size_t main_anchor = main_b != NO_IDX
+                             ? expected_branch_anchor(&lay, &hist, main_b)
+                             : NO_IDX;
+    size_t ff_anchor = ff_b != NO_IDX
+                           ? expected_branch_anchor(&lay, &hist, ff_b)
+                           : NO_IDX;
+    CHECK(main_anchor == a_ci,
+          "main: il blocco non e' ancorato alla radice A");
+    CHECK(ff_b != NO_IDX && hist.branches[ff_b].tip_pos == f1_ci,
+          "ff: la punta non e' il commit F1 del repository di prova");
+    CHECK(ff_anchor == f1_ci,
+          "ff: senza commit propri deve restare sulla propria punta F1");
+    CHECK(ff_anchor != main_anchor,
+          "ff: non deve essere spostato alla radice di main");
+
     bool saw_ff = false, ff_ok = false;
-    for (size_t i = 0; i < sc.anchor_count; i++) {
-        const RenderAnchor *a = &sc.anchors[i];
-        if (a->kind != RENDER_LABEL_BRANCH)
-            continue;
-        if (!saw_ff && text_has_token(a->text, "ff")) {
+    for (size_t i = 0; i < sc.block_count; i++) {
+        const RenderBranchBlock *b = &sc.blocks[i];
+        if (!saw_ff && text_has_token(b->text, "ff")) {
             saw_ff = true;
-            ff_ok = a->p.x == (double)lay.commits[a->commit].lane;
+            ff_ok = b->commit == f1_ci &&
+                    b->p.x == (double)lay.commits[b->commit].lane &&
+                    b->p.y == (double)b->row + RENDER_BLOCK_DY &&
+                    text_has_token(b->text, "upstream/main") &&
+                    !text_has_token(b->text, "main");
         }
     }
-    CHECK(saw_ff, "ff: nessuna etichetta");
-    CHECK(ff_ok, "ff: etichetta non sulla corsia del commit puntato");
+    CHECK(saw_ff, "ff: nessun blocco branch");
+    CHECK(ff_ok, "ff: blocco atteso sotto la punta F1 con upstream/main, "
+                 "non unito a main");
 
-    bool merged = false;
-    for (size_t i = 0; i < sc.anchor_count && !merged; i++)
-        merged = sc.anchors[i].kind == RENDER_LABEL_BRANCH &&
-                 text_has_token(sc.anchors[i].text, "branch1") &&
-                 text_has_token(sc.anchors[i].text, "origin/branch1");
-    CHECK(merged, "branch1 e origin/branch1 non uniti nella stessa etichetta");
+    bool b1_start = false;
+    for (size_t i = 0; i < sc.block_count; i++) {
+        const RenderBranchBlock *b = &sc.blocks[i];
+        if (!text_has_token(b->text, "branch1"))
+            continue;
+        if (b->commit == b1_ci && text_has_token(b->text, "origin/branch1") &&
+            render_block_has_branch(b, b1_b) &&
+            b->branch == history_find_branch(&hist, "branch1"))
+            b1_start = true;
+    }
+    CHECK(b1_start, "branch1 e origin/branch1: blocco atteso insieme su B1 "
+                    "col rappresentante branch1");
+
+    bool fx_start = false;
+    for (size_t i = 0; i < sc.block_count; i++) {
+        const RenderBranchBlock *b = &sc.blocks[i];
+        if (text_has_token(b->text, "feature/x") &&
+            text_has_token(b->text, "origin/feature-x") &&
+            b->commit == fx1_ci && render_block_has_branch(b, fx_b))
+            fx_start = true;
+    }
+    CHECK(fx_start, "feature/x e origin/feature-x: blocco atteso insieme "
+                    "su FX1");
+
+    bool om_ok = false;
+    for (size_t i = 0; i < sc.block_count; i++) {
+        const RenderBranchBlock *b = &sc.blocks[i];
+        if (text_has_token(b->text, "origin/main")) {
+            size_t tip = hist.branches[om_b].tip_pos;
+            om_ok = tip == merge_rm1_ci && b->commit == tip &&
+                    !text_has_token(b->text, "main");
+        }
+    }
+    CHECK(om_ok, "origin/main: remoto indietro atteso sotto la propria punta");
+    CHECK(ob1_b != NO_IDX && ofx_b != NO_IDX && up_b != NO_IDX &&
+              fx_b != NO_IDX,
+          "blocchi branch: branch remoti/locali attesi assenti");
 
     bool has_tag = false;
     for (size_t i = 0; i < sc.anchor_count && !has_tag; i++)
         has_tag = sc.anchors[i].kind == RENDER_LABEL_TAG;
     CHECK(has_tag, "nessuna etichetta di tag nel repository di prova");
 
-    /* ricerca sotto il puntatore: il centro del rettangolo nominale di una
-     * etichetta di branch la ritrova; un punto a sinistra dell'ancora no */
+    /* ricerca sotto il puntatore: il centro del rettangolo nominale di un
+     * blocco-branch lo ritrova; un punto a sinistra no. Anche il tag e'
+     * cliccabile nel proprio rettangolo. */
     size_t bi = NO_IDX;
-    for (size_t i = 0; i < sc.anchor_count && bi == NO_IDX; i++) {
-        const RenderAnchor *a = &sc.anchors[i];
-        if (a->kind == RENDER_LABEL_BRANCH && a->branch != NO_IDX &&
-            text_has_token(a->text, "branch1"))
+    for (size_t i = 0; i < sc.block_count && bi == NO_IDX; i++) {
+        const RenderBranchBlock *b = &sc.blocks[i];
+        if (b->branch != NO_IDX && text_has_token(b->text, "branch1"))
             bi = i;
     }
-    CHECK(bi != NO_IDX, "label_at: etichetta di branch1 assente");
+    CHECK(bi != NO_IDX, "block_at: blocco di branch1 assente");
     if (bi != NO_IDX) {
-        const RenderAnchor *a = &sc.anchors[bi];
-        double cx = a->p.x + RENDER_LABEL_DX + a->w / 2.0;
-        double cy = a->p.y + (double)a->slot;
-        CHECK(render_label_at(&sc, cx, cy) == bi,
-              "label_at: il centro dell'etichetta la ritrova");
-        CHECK(render_label_at(&sc, a->p.x - 1.0, cy) == NO_IDX,
-              "label_at: fuori dall'etichetta nessun gruppo");
-        CHECK(a->branch == history_find_branch(&hist, "branch1"),
-              "label_at: branch rappresentante del gruppo");
+        const RenderBranchBlock *b = &sc.blocks[bi];
+        double x0, y0, x1, y1;
+        render_block_rect(b, &x0, &y0, &x1, &y1);
+        CHECK(render_block_at(&sc, (x0 + x1) / 2.0, (y0 + y1) / 2.0) == bi,
+              "block_at: il centro del blocco lo ritrova");
+        CHECK(render_block_at(&sc, x0 - 0.01, (y0 + y1) / 2.0) == NO_IDX,
+              "block_at: fuori dal blocco nessun blocco");
+        CHECK(b->branch == history_find_branch(&hist, "branch1"),
+              "block_at: branch rappresentante del blocco");
+        const RenderDot *base = NULL;
+        for (size_t k = 0; k < sc.dot_count && !base; k++)
+            if (sc.dots[k].commit == b->commit)
+                base = &sc.dots[k];
+        CHECK(b->commit == b1_ci && base != NULL &&
+                  b->row == base->row && b->p.x == base->p.x &&
+                  b->p.y == (double)b->row + RENDER_BLOCK_DY,
+              "block_at: blocco in riga propria sotto il primo commit di "
+              "branch1");
+    }
+    if (sc.anchor_count > 0) {
+        const RenderAnchor *a = &sc.anchors[0];
+        double x0, y0, x1, y1;
+        render_label_rect(a, &x0, &y0, &x1, &y1);
+        CHECK(render_label_at(&sc, (x0 + x1) / 2.0, (y0 + y1) / 2.0) == 0,
+              "label_at: il centro dell'etichetta tag la ritrova");
+        CHECK(render_label_at(&sc, -5.0, -5.0) == NO_IDX,
+              "label_at: fuori dalle etichette nessun tag");
     }
 
     /* dettagli di un commit di merge: hash completo, genitori con "merge",
@@ -1185,16 +1650,19 @@ static void test_filter_ancestors(const char *repo)
         RenderFilter f = { mask, 0 };
         Render sc;
         render_build(&sc, &data, &hist, &lay, &f);
-        CHECK(sc.dot_count == 6 && sc.rows == 6,
-              "filtro antenati: punti e righe compattati");
+        CHECK(sc.dot_count == 6 && sc.rows == 7,
+              "filtro antenati: punti compattati piu' una riga per il blocco "
+              "branch");
         CHECK(sc.lane_count == 3,
               "filtro antenati: attese 3 corsie, ottenute %zu", sc.lane_count);
         static const char *const subj[6] = { "C2", "C1", "B2", "B1", "B", "A" };
         static const size_t want_lane[6] = { 2, 2, 1, 1, 0, 0 };
+        static const size_t want_row[6] = { 0, 1, 3, 4, 5, 6 };
         bool table_ok = sc.dot_count == 6;
         for (size_t i = 0; i < sc.dot_count && table_ok; i++) {
             const GitCommit *c = &data.commits[sc.dots[i].commit];
-            table_ok = sc.dots[i].row == i && sc.dots[i].lane == want_lane[i] &&
+            table_ok = sc.dots[i].row == want_row[i] &&
+                       sc.dots[i].lane == want_lane[i] &&
                        strncmp(c->message, subj[i], strlen(subj[i])) == 0;
         }
         CHECK(table_ok, "filtro antenati: tabella (soggetto, riga, corsia), "
@@ -1206,18 +1674,51 @@ static void test_filter_ancestors(const char *repo)
                       sc.lines[i].to < lay.commit_count &&
                       mask[sc.lines[i].from] && mask[sc.lines[i].to],
                   "filtro antenati: arco con estremo nascosto");
-        /* fra i commit visibili ci sono il branch2 e i tag base-b e v1.0-lw:
-         * un solo gruppo di branch, gli altri gruppi di branch spariscono */
-        size_t branch_anchors = 0;
-        bool b2_label = false;
-        for (size_t i = 0; i < sc.anchor_count; i++) {
-            if (sc.anchors[i].kind != RENDER_LABEL_BRANCH)
-                continue;
-            branch_anchors++;
-            b2_label = b2_label || text_has_token(sc.anchors[i].text, "branch2");
+        /* fra i commit visibili c'e' il solo blocco di branch2 (in riga
+         * propria subito sotto C1, che sta alla riga compatta 1 in corsia 2)
+         * e il solo tag base-b (sul commit B, riga di scena 5, corsia 0) */
+        size_t c1 = find_message_commit(&data, "C1:");
+        size_t b_ci = find_message_commit(&data, "B:");
+        CHECK(c1 != NO_IDX && b_ci != NO_IDX,
+              "filtro antenati: commit C1 o B assente dal log");
+        CHECK(sc.block_count == 1,
+              "filtro antenati: atteso 1 blocco branch, ottenuti %zu",
+              sc.block_count);
+        if (sc.block_count == 1) {
+            const RenderBranchBlock *b = &sc.blocks[0];
+            CHECK(b->commit == c1 && b->branch == b2 &&
+                      b->branch_count == 1 && b->branches[0] == b2 &&
+                      text_has_token(b->text, "branch2") &&
+                      !b->has_remote && b->has_local,
+                  "filtro antenati: blocco atteso per il solo branch2");
+            CHECK(b->row == 1 && b->p.x == 2.0 && b->p.y == 2.0,
+                  "filtro antenati: blocco branch2 fuori dalla riga/corsia "
+                  "compatta attesa (riga commit %zu, x %.2f, y %.2f)",
+                  b->row, b->p.x, b->p.y);
+            double x0, y0, x1, y1;
+            render_block_rect(b, &x0, &y0, &x1, &y1);
+            CHECK(render_block_at(&sc, (x0 + x1) / 2.0, (y0 + y1) / 2.0) == 0,
+                  "filtro antenati: hit-test del blocco branch2 fallito");
+            CHECK(sc.extent_x >= x1 - 1e-9 && sc.extent_y >= y1 - 1e-9,
+                  "filtro antenati: extent non copre il blocco branch2");
         }
-        CHECK(branch_anchors == 1 && b2_label,
-              "filtro antenati: attesa la sola etichetta di branch2");
+        CHECK(sc.anchor_count == 1,
+              "filtro antenati: atteso il solo tag base-b, ottenute %zu "
+              "etichette",
+              sc.anchor_count);
+        if (sc.anchor_count == 1) {
+            const RenderAnchor *a = &sc.anchors[0];
+            CHECK(a->kind == RENDER_LABEL_TAG && a->commit == b_ci &&
+                      a->row == 5 && a->p.x == 0.0 && a->p.y == 5.0 &&
+                      strcmp(a->text, "base-b") == 0,
+                  "filtro antenati: etichetta tag errata ('%s')", a->text);
+            double x0, y0, x1, y1;
+            render_label_rect(a, &x0, &y0, &x1, &y1);
+            CHECK(render_label_at(&sc, (x0 + x1) / 2.0, (y0 + y1) / 2.0) == 0,
+                  "filtro antenati: hit-test del tag base-b fallito");
+            CHECK(sc.extent_x >= x1 - 1e-9 && sc.extent_y >= y1 - 1e-9,
+                  "filtro antenati: extent non copre il tag base-b");
+        }
         render_free(&sc);
     }
     /* filtro dei soli locali: tutte le punte remote sono raggiungibili dai
@@ -1232,18 +1733,38 @@ static void test_filter_ancestors(const char *repo)
     RenderFilter fl = { mask, RENDER_F_HIDE_REMOTES };
     Render sc2;
     render_build(&sc2, &data, &hist, &lay, &fl);
-    bool remote_name = false;
-    for (size_t i = 0; i < sc2.anchor_count && !remote_name; i++)
-        for (size_t b = 0; b < hist.branch_count && !remote_name; b++)
+    size_t b1_b = history_find_branch(&hist, "branch1");
+    CHECK(b1_b != NO_IDX, "filtro locale: branch1 assente");
+    bool remote_anchor = false;
+    for (size_t i = 0; i < sc2.anchor_count && !remote_anchor; i++)
+        for (size_t b = 0; b < hist.branch_count && !remote_anchor; b++)
             if (hist.branches[b].is_remote &&
                 text_has_token(sc2.anchors[i].text, hist.branches[b].name))
-                remote_name = true;
-    CHECK(!remote_name, "filtro locale: un'etichetta contiene un nome remoto");
+                remote_anchor = true;
+    CHECK(!remote_anchor, "filtro locale: un'etichetta contiene un nome remoto");
+    bool remote_block = false;
+    for (size_t i = 0; i < sc2.block_count && !remote_block; i++) {
+        const RenderBranchBlock *b = &sc2.blocks[i];
+        CHECK(b->branch_count >= 1 && b->branches != NULL,
+              "filtro locale: blocco branch %zu senza membri", i);
+        if (b->branch == NO_IDX || b->branch >= hist.branch_count ||
+            hist.branches[b->branch].is_remote)
+            remote_block = true;
+        for (size_t k = 0; k < b->branch_count && !remote_block; k++) {
+            size_t bi = b->branches[k];
+            if (bi >= hist.branch_count || hist.branches[bi].is_remote)
+                remote_block = true;
+        }
+    }
+    CHECK(!remote_block,
+          "filtro locale: un blocco contiene un indice di branch remoto");
     bool only_local = false;
-    for (size_t i = 0; i < sc2.anchor_count && !only_local; i++)
-        only_local = sc2.anchors[i].kind == RENDER_LABEL_BRANCH &&
-                     text_has_token(sc2.anchors[i].text, "branch1") &&
-                     !sc2.anchors[i].has_remote;
+    for (size_t i = 0; i < sc2.block_count && !only_local; i++) {
+        const RenderBranchBlock *b = &sc2.blocks[i];
+        only_local = text_has_token(b->text, "branch1") && !b->has_remote &&
+                     b->has_local && b->branch_count == 1 &&
+                     b->branches[0] == b1_b;
+    }
     CHECK(only_local, "filtro locale: branch1 e origin/branch1 non separati");
     render_free(&sc2);
 
@@ -1544,7 +2065,7 @@ static bool make_remote_only_repo(const char *path, char *err, size_t err_size)
 }
 
 /* Filtro dei soli locali: R, raggiungibile solo dal remoto, sparisce con la
- * sua corsia e la sua etichetta. */
+ * sua corsia e i suoi riferimenti. */
 static void test_filter_local_remote_only(const char *path)
 {
     GitData data;
@@ -1567,17 +2088,24 @@ static void test_filter_local_remote_only(const char *path)
     RenderFilter f = { mask, RENDER_F_HIDE_REMOTES };
     Render sc;
     render_build(&sc, &data, &hist, &lay, &f);
-    CHECK(sc.dot_count == 2 && sc.lane_count == 1,
-          "filtro locale: %zu commit su %zu corsie (attesi 2 su 1)",
-          sc.dot_count, sc.lane_count);
+    CHECK(sc.dot_count == 2 && sc.rows == 3 && sc.lane_count == 1,
+          "filtro locale: %zu commit, %zu righe, %zu corsie (attesi 2, 3, 1)",
+          sc.dot_count, sc.rows, sc.lane_count);
     CHECK(sc.dot_count == 2 && sc.dots[0].row == 0 && sc.dots[1].row == 1 &&
               sc.dots[0].lane == 0 && sc.dots[1].lane == 0,
           "filtro locale: righe e corsie compatte");
     bool remote = false;
     for (size_t i = 0; i < sc.anchor_count && !remote; i++)
         remote = strstr(sc.anchors[i].text, "origin/tmp") != NULL;
-    CHECK(!remote, "filtro locale: etichetta del remoto presente");
-    CHECK(sc.anchor_count == 1, "filtro locale: attesa la sola etichetta main");
+    for (size_t i = 0; i < sc.block_count && !remote; i++)
+        remote = strstr(sc.blocks[i].text, "origin/tmp") != NULL;
+    CHECK(!remote, "filtro locale: blocco o etichetta del remoto presente");
+    CHECK(sc.anchor_count == 0, "filtro locale: nessuna etichetta tag attesa");
+    CHECK(sc.block_count == 1 && sc.blocks[0].has_local &&
+              !sc.blocks[0].has_remote &&
+              sc.blocks[0].row == 1 && sc.blocks[0].p.y == 2.0 &&
+              text_has_token(sc.blocks[0].text, "main"),
+          "filtro locale: atteso il solo blocco main in riga propria sotto A");
     render_free(&sc);
     free(mask);
     free_all(&data, &cfg, &hist, &lay);
@@ -1653,6 +2181,7 @@ int main(int argc, char **argv)
     test_empty();
     test_palette();
     test_label_collisions();
+    test_head_representative();
     test_line_colors();
 
     if (argc >= 2) {

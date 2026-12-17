@@ -17,12 +17,13 @@ Il programma non scrive mai sul repository: legge la storia tramite processi
   archi tra commit), etichette dei riferimenti remoti sulla corsia del locale,
   catene anonime con corsie riusabili; `gitgraph_dump --layout`.
 - **Fase 5 (completata)**: disegno con SDL3/SDL3_ttf (`gitgraph`): geometria
-  della scena senza SDL (`src/render.c`), finestra con corsie colorate, archi a
-  gomito sulla riga, etichette dei riferimenti unite e impilate (con i tag),
-  marcatura di HEAD, diramazioni ambigue tratteggiate, scorrimento e zoom;
-  disegno verificabile senza finestra (driver `dummy`).
+  della scena senza SDL (`src/render.c`), finestra con riquadri dei commit e
+  archi a gomito sulla riga, blocchi-commit verdi dei branch in una riga propria
+  sotto il primo commit ed etichette gialle dei tag, marcatura di HEAD, diramazioni
+  ambigue tratteggiate, scorrimento e zoom; disegno verificabile senza finestra
+  (driver `dummy`).
 - **Fase 6 (completata)**: archi di merge piu' sottili e trasparenti delle
-  catene, con un anello sul commit di destinazione; selezione di commit e rami
+  catene, con il commit di destinazione evidenziato; selezione di commit e rami
   con pannello dei dettagli, barra di stato e copia dell'hash; filtri "soli
   locali" e "antenati di un ramo" con righe e corsie compatte; strumenti
   `gitgraph_dump --summary` e `--suggest-parents`; opzioni GUI `--select` e
@@ -379,21 +380,22 @@ e gli archi tra commit.
   geometria del disegno (fase 5) e' in `src/render.c`, sempre senza SDL; il
   disegno vero e proprio e' in `src/gui_main.c`.
 
-## Rendering (fasi 5 e 6)
+## Rendering
 
 `gitgraph` disegna la scena in una finestra SDL3/SDL3_ttf. La geometria e' il
 modulo `render` (senza SDL): dai numeri del layout produce, in **unita' di
 scena** (x = corsia, y = riga, 0 = commit piu' recente in alto), i punti dei
-commit, le polilinee degli archi e le ancore delle etichette. Il disegnatore
-sceglie passo di corsia e di riga, margini, zoom e scorrimento, e traduce in
-pixel.
+commit, le polilinee degli archi, i blocchi-commit dei branch e le ancore
+delle etichette dei tag. A zoom 1 le card sono larghe 134 px; commit e branch
+sono alti 48 px, i tag 24 px. Il disegnatore sceglie
+passo di corsia e di riga, margini, zoom e scorrimento, e traduce in pixel.
 
 Cosa si vede:
 
-- **Punti dei commit**: uno per commit, alla sua corsia, colorato per corsia
-  (palette ciclica di 16 colori, deterministica). Il commit di HEAD ha un
-  anello bianco; i commit anonimi (senza proprietario) hanno un colore
-  attenuato.
+- **Commit**: un riquadro grigio con l'hash abbreviato per ogni commit, su
+  sfondo chiaro e con corsie distanziate. HEAD e' evidenziata in corallo, la
+  destinazione di un merge in blu; i commit anonimi (senza proprietario) hanno
+  un riquadro grigio attenuato.
 - **Archi**: ogni riga ha un solo commit, quindi il gomito sta **su una riga**
   e non su una mezzeria. Il primo genitore e' un segmento verticale; la
   **diramazione** e' verticale nella corsia del figlio fino alla riga del
@@ -403,27 +405,37 @@ Cosa si vede:
   (nessun punto dentro un tratto orizzontale, nessun punto di un'altra catena
   dentro un tratto verticale) sono verificate dal test `render`.
 - **Archi di merge**: il genitore di merge (e i successivi) si disegna piu'
-  sottile e trasparente delle catene, e il commit di destinazione ha un piccolo
-  anello: si vede subito dove il merge e' entrato, anche quando il ramo
-  prosegue dopo il merge (la sua punta non ha l'anello).
+  sottile e con una tinta blu; il riquadro del commit al quale arriva
+  l'arco riprende la stessa tinta, anche quando il ramo prosegue oltre.
 - **Diramazioni ambigue**: non si disegnano archi a livello di branch. Quando il
   padre e' ambiguo (padre suggerito, vedi il modello), l'arco di diramazione
   dal commit proprietario piu' vecchio al primo genitore si disegna
   **tratteggiato**, come ipotesi da confermare con `[parents]`; la paternita'
   coincide con la catena dei commit e non si duplica.
-- **Etichette dei riferimenti**: una per commit, alla corsia e riga del
-  **commit puntato** (non della famiglia): un branch riallineato
-  (fast-forward) e i suoi alias compaiono sul commit di main dove sono
-  davvero. I riferimenti locali e remoti dello stesso commit si uniscono in una
-  sola etichetta (`branch1, origin/branch1`); gruppi diversi sullo stesso
-  commit si impilano (branch prima dei tag) senza sovrapporsi. Il branch
-  corrente (HEAD) e' evidenziato; i remoti sono attenuati.
-- **Tag**: etichette a se', con un colore diverso dai branch, ancorate alla
-  corsia del commit puntato.
-- **Selezione**: il click sinistro su un commit lo seleziona (anello) ed
-  evidenzia gli archi verso i suoi genitori e figli; il click su un'etichetta
-  seleziona il ramo, evidenzia i suoi commit e l'arco di diramazione e attenua
-  il resto; il click nel vuoto deseleziona. Il trascinamento non seleziona.
+- **Branch e tag**: riquadri collegati al commit. Il nome di ogni branch e'
+  in un riquadro-commit **verde** centrato sulla corsia, in una **riga propria
+  subito sotto il primo commit del ramo** (il piu' vecchio commit posseduto dal
+  branch, in basso nel grafo), collegato a quel commit da un tratto verticale:
+  e' il "commit zero" del branch, nello stile di TortoiseSVN. La riga del
+  blocco allunga il grafo e fa slittare di una riga i commit successivi; il
+  blocco si disegna per ultimo, sopra a commit, archi e tag, quindi non viene
+  mai coperto; resta visibile e cliccabile anche senza font o sotto lo zoom
+  minimo del testo (in tal caso senza testo). Il blocco compare solo se la
+  punta del branch e' visibile: un filtro che nasconde la punta fa sparire
+  anche il blocco. Un riferimento senza
+  commit propri (per esempio un remoto specchio) usa il primo commit di un
+  branch con la stessa punta; altrimenti resta sulla propria punta. I branch
+  dello stesso commit condividono un solo riquadro, col rappresentante per
+  primo; HEAD si distingue con il testo in grassetto. I tag sono etichette
+  gialle in alto a destra del commit puntato. I nomi lunghi vengono abbreviati
+  nel grafo; restano completi
+  nei dettagli. La ricerca dalla toolbar o con `--search` accetta al massimo
+  127 byte di testo.
+- **Selezione**: il click sinistro su un commit lo seleziona (bordo blu) ed
+  evidenzia gli archi verso i suoi genitori e figli; il click su un blocco di
+  branch seleziona il ramo, evidenzia i suoi commit e l'arco di diramazione e
+  attenua il resto; il click su un'etichetta di tag seleziona il commit
+  puntato. Il click nel vuoto deseleziona. Il trascinamento non seleziona.
 - **Pannello dei dettagli** (~380 px): si accende di default quando c'e' una
   selezione e si attiva con Tab. Mostra hash completo, autore, data, messaggio
   (a capo, max 12 righe), genitori abbreviati (\"merge\" se sono piu' d'uno),
@@ -431,11 +443,13 @@ Cosa si vede:
   suggerito. C copia l'hash negli appunti; Esc prima deseleziona, poi esce.
   La barra di stato riporta commit visibili, corsie, filtro attivo e selezione.
 - **Filtri**: R nasconde i remoti (restano i soli commit raggiungibili da
-  branch locali, tag o HEAD; le etichette remote spariscono). Con un branch
+  branch locali, tag o HEAD; i blocchi dei branch remoti spariscono). Con un
+  branch
   selezionato, B mostra solo la storia ancestrale della sua punta (premuto di
   nuovo torna alla vista intera). A azzera selezione e filtri. F5 ricarica il
   repository. Il filtro e' solo una maschera di commit visibili: righe e corsie
-  si compattano senza buchi e gli archi con un estremo nascosto vengono
+  si compattano senza buchi (le righe proprie dei blocchi branch restano
+  inserite sotto i commit visibili) e gli archi con un estremo nascosto vengono
   scartati, ma Layout e History non cambiano.
 
 Comandi: frecce per scorrere, PagSu/PagGiu di una schermata, Home/Fine,
@@ -565,20 +579,26 @@ Diciannove test senza finestra (15 se la GUI non e' compilata):
    primo genitore verticale di 2 punti, diramazione e merge di 3 punti con il
    gomito **sulla riga** giusta (verificati anche su un layout costruito a
    mano, con coordinate attese), le diramazioni ambigue tratteggiate (e solo
-   quelle, col conteggio atteso), le **etichette**
-   (un gruppo per commit puntato, locale+remoto uniti, una etichetta per i tag,
-   impilate senza sovrapporsi), il colore di corsia deterministico (palette
-   ciclica di 16), il determinismo (due costruzioni identiche) e un layout vuoto
-   che produce una scena vuota. Verifica inoltre che la **destinazione di un
-   merge** sia marcata e che la punta di un ramo che prosegue dopo il merge non
-   lo sia; la **ricerca sotto il puntatore** (il centro di un punto e di
-   un'etichetta si ritrovano, fuori no); il **testo del pannello** (hash
+   quelle, col conteggio atteso), i **blocchi branch** (un blocco per commit di
+   partenza, branch uniti, centrati sulla corsia in una riga propria sotto il
+   commit che allunga il grafo, col rappresentante che preferisce HEAD,
+   hit-test ed extent) e le **etichette
+   tag** (un gruppo per commit puntato, senza sovrapporsi, hit-test ed extent;
+   tutte le card hanno le stesse misure fisse),
+   il colore di corsia deterministico dell'API `render` (palette ciclica di
+   16; la GUI a riquadri non lo usa), il determinismo (due costruzioni
+   identiche) e un layout vuoto che produce una scena vuota. Verifica inoltre
+   che la **destinazione di un merge** sia marcata e che la punta di un ramo
+   che prosegue dopo il merge non lo sia; la **ricerca sotto il puntatore** (il
+   centro di un punto, di un blocco branch e di un'etichetta tag si ritrovano,
+   fuori no); il **testo del pannello** (hash
    completo, autore, data, messaggio a capo con al massimo 12 righe, genitori
    abbreviati con "(merge)", riferimenti, ramo proprietario con padre, stato,
    motivazione, padre suggerito); i **filtri** (maschera di commit visibili,
-   righe e corsie compatte senza buchi, archi ed etichette dei commit nascosti
-   assenti, un commit raggiungibile solo da un remoto che sparisce con la sua
-   corsia, invarianza di Layout e History). Sul repository di prova e su tre
+   righe e corsie compatte senza buchi, archi, blocchi ed etichette dei commit
+   nascosti assenti, un commit raggiungibile solo da un remoto che sparisce con
+   la sua corsia, invarianza di Layout e History). Sul repository di prova e su
+   tre
    repository sintetici costruiti dal test (`x`/`y`/`z` cancellati, 30 rami
    mergiati e cancellati in sequenza, un repository pseudo-casuale con seme
    fisso e rami che si sovrappongono) verifica che **nessun punto stia dentro
