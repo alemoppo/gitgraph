@@ -230,9 +230,31 @@ if(GG_GUI_OK)
     # normalizzazione dei percorsi) ed e' compilato sia nella GUI sia nel test
     # headless, cosi' le correzioni restano coperte senza aprire finestre.
     add_executable(gitgraph src/gui_main.c src/gui_open.c)
+    if(MSVC)
+        target_sources(gitgraph PRIVATE src/gitgraph.manifest)
+    else()
+        enable_language(RC)
+        target_sources(gitgraph PRIVATE src/gitgraph.rc)
+        set_source_files_properties(src/gitgraph.rc PROPERTIES
+            OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/gitgraph.manifest")
+    endif()
     target_link_libraries(gitgraph PRIVATE gg_core SDL3::SDL3 SDL3_ttf::SDL3_ttf)
 
     add_executable(test_gui_open tests/test_gui_open.c src/gui_open.c)
+    add_executable(test_gui_dpi tests/test_gui_dpi.c)
+    target_link_libraries(test_gui_dpi PRIVATE gg_core SDL3::SDL3)
+    foreach(scale IN ITEMS 1.25 1.5)
+        set(shot "${CMAKE_CURRENT_BINARY_DIR}/gui_dpi_${scale}.bmp")
+        add_test(NAME gui_dpi_render_${scale}
+                 COMMAND gitgraph --width 1200 --height 900
+                         --screenshot "${shot}" "${GG_TEST_REPO}")
+        set_tests_properties(gui_dpi_render_${scale} PROPERTIES
+            ENVIRONMENT "GITGRAPH_HEADLESS_SCALE=${scale}"
+            FIXTURES_REQUIRED testrepo FIXTURES_SETUP dpi_${scale})
+        add_test(NAME gui_dpi_check_${scale} COMMAND test_gui_dpi "${shot}" ${scale})
+        set_tests_properties(gui_dpi_check_${scale} PROPERTIES
+            FIXTURES_REQUIRED dpi_${scale})
+    endforeach()
     target_link_libraries(test_gui_open PRIVATE gg_core SDL3::SDL3)
     if(MSVC)
         target_compile_options(test_gui_open PRIVATE /W4 /utf-8)
@@ -242,7 +264,7 @@ if(GG_GUI_OK)
     if(MSVC)
         target_compile_options(gitgraph PRIVATE /W4 /utf-8)
     else()
-        target_compile_options(gitgraph PRIVATE -Wall -Wextra -Wpedantic)
+        target_compile_options(gitgraph PRIVATE "$<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-Wpedantic>")
         # sqrtf: su MinGW-w64 basta la CRT, ma -lm e' innocuo e rende esplicita
         # la dipendenza altrove.
         target_link_libraries(gitgraph PRIVATE m)

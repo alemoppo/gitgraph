@@ -483,6 +483,23 @@ applicano al repository scelto: se non sono valide, in modalita' interattiva
 compare un avviso nella barra di stato, mentre in modalita' headless il
 programma termina con errore.
 
+### DPI e monitor multipli
+
+Su Windows la finestra dichiara Per-Monitor V2. La GUI usa la scala del
+monitor corrente per toolbar, pannelli e grafo; lo zoom del grafo resta
+indipendente. Le dimensioni indicate sopra sono riferite al 100%. Al cambio
+di scala il testo viene rasterizzato di nuovo e i click vengono convertiti
+nelle coordinate logiche del renderer. `--width` e `--height` restano le
+dimensioni iniziali della finestra in pixel su Windows.
+
+Per diagnosticare un passaggio tra monitor impostare `GITGRAPH_DEBUG_DPI=1`:
+il log mostra display, scala, output e area logica quando cambiano.
+In headless la scala predefinita e' 1; `GITGRAPH_HEADLESS_SCALE` permette di
+simulare valori da 1 a 4 (es. `1.25` o `1.5`) lasciando invariata la
+risoluzione del BMP. La simulazione non modifica le impostazioni di Windows.
+
+### Verifica senza finestra
+
 La finestra e' facoltativa per la verifica: con `--headless` (o con
 `--screenshot`) il programma usa il driver video `dummy` e il renderer
 software, cosi' disegna senza aprire nulla:

@@ -28,6 +28,7 @@
  */
 #include "config.h"
 #include "gitdata.h"
+#include "gui_dpi.h"
 #include "gui_open.h"
 #include "gui_search.h"
 #include "history.h"
@@ -47,7 +48,31 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Passo base in pixel di una corsia e di una riga, a zoom 1. */
+/* Un'unica finestra e un unico font condivisi fra avvio e grafo, sul thread UI. */
+static GuiDpi dpi;
+static float headless_scale;
+
+static void ui_font_size(TTF_Font *font, float pt)
+{
+    TTF_SetFontSize(font, pt * dpi.scale);
+}
+
+static bool sync_display(SDL_Window *win, SDL_Renderer *ren)
+{
+    GuiDpi old = dpi;
+    if (!dpi_sync(&dpi, win, ren, headless_scale))
+        return false;
+    if ((old.display != dpi.display || old.scale != dpi.scale ||
+         old.pixels_w != dpi.pixels_w || old.pixels_h != dpi.pixels_h) &&
+        SDL_getenv("GITGRAPH_DEBUG_DPI")) {
+        SDL_Log("DPI: display=%u scale=%.3f output=%dx%d logical=%dx%d",
+                (unsigned)dpi.display, dpi.scale, dpi.pixels_w, dpi.pixels_h,
+                dpi.width, dpi.height);
+    }
+    return true;
+}
+
+/* Passo base in unita' logiche di una corsia e di una riga, a zoom 1. */
 #define LANE_W 200.0f
 #define ROW_H ((float)RENDER_ROW_PX)
 #define COMMIT_W 134.0f
@@ -297,24 +322,29 @@ static void fill_round_rect(SDL_Renderer *ren, float x, float y, float w,
         SDL_RenderFillRect(ren, &r);
         return;
     }
-    int rows = (int)ceilf(h);
+    /* Il renderer software tronca separatamente posizione e altezza.
+     * Scandire i pixel fisici evita buchi a scale frazionarie. */
+    float s = dpi.scale;
+    int top = (int)roundf(y * s);
+    int rows = (int)roundf((y + h) * s) - top;
+    rad *= s;
     for (int iy = 0; iy < rows; iy++) {
-        float row_h = fminf(1.0f, h - (float)iy);
-        float py0 = (float)iy + row_h / 2.0f;
+        float py0 = (float)iy + 0.5f;
         float inset = 0.0f;
         if (py0 < rad) {
             float d = rad - py0;
             inset = rad - sqrtf(rad * rad - d * d);
-        } else if (py0 > h - rad) {
-            float d = py0 - (h - rad);
+        } else if (py0 > rows - rad) {
+            float d = py0 - (rows - rad);
             inset = rad - sqrtf(rad * rad - d * d);
         }
-        if (inset < 0.0f)
-            inset = 0.0f;
-        float span = w - 2.0f * inset;
-        if (span <= 0.0f)
+        float left = roundf(x * s + inset);
+        float right = roundf((x + w) * s - inset);
+        if (right <= left)
             continue;
-        SDL_FRect row = { x + inset, y + (float)iy, span, row_h };
+        /* Piccolo margine contro il troncamento dopo la divisione per s. */
+        SDL_FRect row = { (left + 0.001f) / s, (top + iy + 0.001f) / s,
+                          (right - left + 0.001f) / s, 1.001f / s };
         SDL_RenderFillRect(ren, &row);
     }
 }
@@ -382,7 +412,8 @@ static void draw_text(SDL_Renderer *ren, TTF_Font *font, float x, float y,
         return;
     SDL_Texture *t = SDL_CreateTextureFromSurface(ren, s);
     if (t) {
-        SDL_FRect dst = { x, y, (float)s->w, (float)s->h };
+        SDL_FRect dst = { dpi_snap(x, dpi.scale), dpi_snap(y, dpi.scale),
+                          s->w / dpi.scale, s->h / dpi.scale };
         SDL_RenderTexture(ren, t, NULL, &dst);
         SDL_DestroyTexture(t);
     }
@@ -512,15 +543,28 @@ static void draw_graph_text(SDL_Renderer *ren, TTF_Font *font, App *app,
                             const char *text, const LabelStyle *style,
                             SDL_FRect area, float pt, Uint8 alpha)
 {
-    int qpt = (int)(pt * 4.0f + 0.5f);
-    int sw = 0, sh = 0;
-    SDL_Texture *tex = label_cache_get(app, ren, font, text, style, qpt, &sw, &sh);
-    if (!tex || sw <= 0 || sh <= 0 || area.w <= 0 || area.h <= 0)
+    if (area.w <= 0 || area.h <= 0)
         return;
-    float scale = fminf(1.0f, fminf(area.w / (float)sw, area.h / (float)sh));
-    float w = (float)sw * scale, h = (float)sh * scale;
-    SDL_FRect dst = { area.x + (area.w - w) / 2.0f,
-                      area.y + (area.h - h) / 2.0f, w, h };
+    int qpt = (int)lroundf(pt * dpi.scale * 4.0f);
+    int sw = 0, sh = 0;
+    SDL_Texture *tex;
+    /* Se i glifi non entrano, rasterizza a corpo minore. Mai deformare
+     * una texture gia' pronta per adattarla al rettangolo. */
+    for (;;) {
+        if (qpt < 4)
+            return;
+        tex = label_cache_get(app, ren, font, text, style, qpt, &sw, &sh);
+        if (!tex || sw <= 0 || sh <= 0)
+            return;
+        float fit = fminf(area.w * dpi.scale / sw, area.h * dpi.scale / sh);
+        if (fit >= 1.0f)
+            break;
+        int next = (int)floorf(qpt * fit);
+        qpt = next < qpt ? next : qpt - 1;
+    }
+    float w = sw / dpi.scale, h = sh / dpi.scale;
+    SDL_FRect dst = { dpi_snap(area.x + (area.w - w) / 2.0f, dpi.scale),
+                      dpi_snap(area.y + (area.h - h) / 2.0f, dpi.scale), w, h };
     SDL_SetTextureAlphaMod(tex, alpha);
     SDL_RenderTexture(ren, tex, NULL, &dst);
     SDL_SetTextureAlphaMod(tex, 255);
@@ -640,7 +684,7 @@ static void prepare_graph_labels(Render *sc, TTF_Font *font)
 {
     if (!font)
         return;
-    TTF_SetFontSize(font, LABEL_PT);
+    ui_font_size(font, LABEL_PT);
     for (size_t i = 0; i < sc->anchor_count; i++) {
         RenderAnchor *a = &sc->anchors[i];
         prepare_graph_text(font, a->text, false, &a->display_text);
@@ -752,10 +796,10 @@ static void draw_text_centered(SDL_Renderer *ren, TTF_Font *font, int w,
     if (!font || !text)
         return;
     float old_pt = TTF_GetFontSize(font);
-    TTF_SetFontSize(font, pt);
-    int tw = 0, th = 0;
-    if (TTF_GetStringSize(font, text, strlen(text), &tw, &th) && tw > 0)
-        draw_text(ren, font, (float)(w - tw) / 2.0f, y, text, strlen(text), fg);
+    ui_font_size(font, pt);
+    float tw = measure_text(font, text, strlen(text));
+    if (tw > 0)
+        draw_text(ren, font, (w - tw) / 2.0f, y, text, strlen(text), fg);
     TTF_SetFontSize(font, old_pt);
 }
 
@@ -806,7 +850,7 @@ static void draw_start_screen(SDL_Renderer *ren, TTF_Font *font, int w, int h,
 /* Schermata iniziale: restituisce il percorso scelto (da liberare con free),
  * oppure NULL se l'utente chiude la finestra. */
 static char *run_start_screen(SDL_Window *win, SDL_Renderer *ren,
-                              TTF_Font *font, int *w, int *h,
+                              TTF_Font *font,
                               const char *initial_message)
 {
     StartState st;
@@ -840,8 +884,10 @@ static char *run_start_screen(SDL_Window *win, SDL_Renderer *ren,
                     }
                 } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
                            ev.button.button == SDL_BUTTON_LEFT) {
-                    SDL_GetWindowSizeInPixels(win, w, h);
-                    if (point_in_rect(start_button_rect(*w, *h), ev.button.x,
+                    if (!sync_display(win, ren) ||
+                        !SDL_ConvertEventToRenderCoordinates(ren, &ev))
+                        continue;
+                    if (point_in_rect(start_button_rect(dpi.width, dpi.height), ev.button.x,
                                       ev.button.y)) {
                         st.message[0] = '\0';
                         picker_open(st.picker, win);
@@ -871,12 +917,13 @@ static char *run_start_screen(SDL_Window *win, SDL_Renderer *ren,
         }
 
         if (running && !chosen) {
-            SDL_GetWindowSizeInPixels(win, w, h);
+            if (!sync_display(win, ren))
+                continue;
             bool busy = false;
             SDL_LockMutex(st.picker->lock);
             busy = st.picker->busy;
             SDL_UnlockMutex(st.picker->lock);
-            draw_start_screen(ren, font, *w, *h, st.message, busy);
+            draw_start_screen(ren, font, dpi.width, dpi.height, st.message, busy);
             SDL_RenderPresent(ren);
         }
     }
@@ -1458,7 +1505,7 @@ static float measure_text(TTF_Font *font, const char *s, size_t len)
     int tw = 0, th = 0;
     if (!TTF_GetStringSize(font, s, len, &tw, &th))
         return 0.0f;
-    return (float)tw;
+    return tw / dpi.scale;
 }
 
 /* Testo mandato a capo in base alla larghezza reale in pixel, senza spezzare le
@@ -1564,11 +1611,11 @@ static void draw_field(SDL_Renderer *ren, TTF_Font *font, float x, float *y,
                        const char *value, size_t value_len, SDL_Color vcolor,
                        bool bold)
 {
-    TTF_SetFontSize(font, 9.5f);
+    ui_font_size(font, 9.5f);
     TTF_SetFontStyle(font, TTF_STYLE_BOLD);
     SDL_Color cap = { 118, 132, 158, 255 };
     draw_text(ren, font, x, *y + 1.0f, label, strlen(label), cap);
-    TTF_SetFontSize(font, 12.0f);
+    ui_font_size(font, 12.0f);
     TTF_SetFontStyle(font, bold ? TTF_STYLE_BOLD : TTF_STYLE_NORMAL);
     float vy = *y;
     float maxw = w - col;
@@ -1584,7 +1631,7 @@ static void draw_field(SDL_Renderer *ren, TTF_Font *font, float x, float *y,
 static void draw_section_header(SDL_Renderer *ren, TTF_Font *font, float x,
                                 float *y, float w, const char *label)
 {
-    TTF_SetFontSize(font, 9.5f);
+    ui_font_size(font, 9.5f);
     TTF_SetFontStyle(font, TTF_STYLE_BOLD);
     SDL_Color cap = { 122, 176, 208, 255 };
     draw_text(ren, font, x, *y, label, strlen(label), cap);
@@ -1619,7 +1666,7 @@ static float panel_label_col(TTF_Font *font, float content_w)
         "AUTORE", "DATA", "GENITORI", "RIFERIMENTI", "RAMO", "STATO",
         "MOTIVO", "PADRE SUGGERITO"
     };
-    TTF_SetFontSize(font, 9.5f);
+    ui_font_size(font, 9.5f);
     TTF_SetFontStyle(font, TTF_STYLE_BOLD);
     float maxw = 0.0f;
     for (size_t i = 0; i < sizeof labels / sizeof labels[0]; i++) {
@@ -1736,13 +1783,13 @@ static void draw_search_list(SDL_Renderer *ren, TTF_Font *font, Model *m,
     char hdr[64];
     snprintf(hdr, sizeof hdr, "RISULTATI  %zu/%zu", pos + 1,
              app->search_hit_count);
-    TTF_SetFontSize(font, 9.5f);
+    ui_font_size(font, 9.5f);
     TTF_SetFontStyle(font, TTF_STYLE_BOLD);
     SDL_Color cap = { 122, 176, 208, 255 };
     draw_text(ren, font, tx, sl.y + 2.0f, hdr, strlen(hdr), cap);
     float hdrw = measure_text(font, hdr, strlen(hdr));
     const char *hint = "F3/Shift+F3";
-    TTF_SetFontSize(font, 8.5f);
+    ui_font_size(font, 8.5f);
     TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
     float hw = measure_text(font, hint, strlen(hint));
     if (tx + hdrw + 14.0f + hw <= sl.x + sl.w) {
@@ -1773,7 +1820,7 @@ static void draw_search_list(SDL_Renderer *ren, TTF_Font *font, Model *m,
         char sh[16];
         gitdata_short_hash(c->hash, 7, sh);
         TTF_SetFontStyle(font, TTF_STYLE_BOLD);
-        TTF_SetFontSize(font, 10.5f);
+        ui_font_size(font, 10.5f);
         SDL_Color hc = cur ? (SDL_Color){ 162, 224, 250, 255 }
                            : (SDL_Color){ 132, 166, 198, 255 };
         draw_text(ren, font, sl.x + 2.0f, ry + 4.0f, sh, strlen(sh), hc);
@@ -1781,14 +1828,14 @@ static void draw_search_list(SDL_Renderer *ren, TTF_Font *font, Model *m,
         float mx = sl.x + 2.0f + hwid + 10.0f;
         float mw = sl.x + sl.w - mx;
         TTF_SetFontStyle(font, cur ? TTF_STYLE_BOLD : TTF_STYLE_NORMAL);
-        TTF_SetFontSize(font, 11.0f);
+        ui_font_size(font, 11.0f);
         SDL_Color mc = cur ? (SDL_Color){ 232, 240, 252, 255 }
                            : (SDL_Color){ 196, 206, 222, 255 };
         char line[160];
         gui_search_first_line(c->message, line, sizeof line);
         draw_text_fit(ren, font, mx, ry + 2.5f, line, strlen(line), mw, mc);
         TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
-        TTF_SetFontSize(font, 9.5f);
+        ui_font_size(font, 9.5f);
         SDL_Color ac = cur ? (SDL_Color){ 170, 188, 208, 255 }
                            : (SDL_Color){ 126, 140, 164, 255 };
         const char *author = c->author ? c->author : "";
@@ -1831,7 +1878,7 @@ static void draw_panel(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
     SDL_RenderLine(ren, x - 1.0f, y0, x - 1.0f, y0 + h);
     if (font) {
         TTF_SetFontStyle(font, TTF_STYLE_BOLD);
-        TTF_SetFontSize(font, 12.0f);
+        ui_font_size(font, 12.0f);
         SDL_Color title = { 224, 231, 244, 255 };
         draw_text(ren, font, x + 18.0f, y0 + 12.0f, "DETTAGLI", 8, title);
         SDL_SetRenderDrawColor(ren, 112, 190, 160, 255);
@@ -1890,11 +1937,11 @@ static void draw_panel(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
         if (line_prefix(p, len, "selezione: branch ", &rest, &rest_len)) {
             mode = MODE_NORMAL;
             TTF_SetFontStyle(font, TTF_STYLE_BOLD);
-            TTF_SetFontSize(font, 9.5f);
+            ui_font_size(font, 9.5f);
             SDL_Color cap = { 118, 206, 160, 255 };
             draw_text(ren, font, tx, ty, "BRANCH SELEZIONATO", 18, cap);
             ty += 14.0f;
-            TTF_SetFontSize(font, 15.0f);
+            ui_font_size(font, 15.0f);
             TTF_SetFontStyle(font, TTF_STYLE_BOLD);
             SDL_Color vc = { 156, 238, 190, 255 };
             draw_wrapped_line(ren, font, tx, &ty, content_w, rest, rest_len,
@@ -1903,11 +1950,11 @@ static void draw_panel(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
         } else if (line_prefix(p, len, "commit: ", &rest, &rest_len)) {
             mode = MODE_NORMAL;
             TTF_SetFontStyle(font, TTF_STYLE_BOLD);
-            TTF_SetFontSize(font, 9.5f);
+            ui_font_size(font, 9.5f);
             SDL_Color cap = { 118, 132, 158, 255 };
             draw_text(ren, font, tx, ty, "COMMIT", 6, cap);
             ty += 14.0f;
-            TTF_SetFontSize(font, 12.0f);
+            ui_font_size(font, 12.0f);
             TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
             SDL_Color vc = { 142, 214, 242, 255 };
             draw_wrapped_line(ren, font, tx, &ty, content_w, rest, rest_len, vc,
@@ -1979,13 +2026,13 @@ static void draw_panel(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
             draw_field(ren, font, tx, &ty, content_w, col, bottom,
                        "PADRE SUGGERITO", rest, rest_len, vc, false);
         } else if (mode == MODE_MESSAGE) {
-            TTF_SetFontSize(font, 12.5f);
+            ui_font_size(font, 12.5f);
             TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
             SDL_Color vc = { 226, 232, 242, 255 };
             draw_wrapped_line(ren, font, tx, &ty, content_w, p, len, vc, 17.0f,
                               bottom);
         } else if (mode == MODE_MOTIVO) {
-            TTF_SetFontSize(font, 11.5f);
+            ui_font_size(font, 11.5f);
             TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
             SDL_Color vc = { 176, 186, 204, 255 };
             float maxw = content_w - col;
@@ -1994,7 +2041,7 @@ static void draw_panel(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
             draw_wrapped_line(ren, font, tx + col, &ty, maxw, p, len, vc,
                               15.5f, bottom);
         } else {
-            TTF_SetFontSize(font, 12.0f);
+            ui_font_size(font, 12.0f);
             TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
             SDL_Color vc = { 190, 198, 214, 255 };
             draw_wrapped_line(ren, font, tx, &ty, content_w, p, len, vc, 17.0f,
@@ -2043,7 +2090,7 @@ static void draw_status(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
              notice[0] ? "   |   " : "", notice);
     if (!font)
         return;
-    TTF_SetFontSize(font, STATUS_PT);
+    ui_font_size(font, STATUS_PT);
     SDL_Color fg = { 190, 197, 210, 255 };
     draw_text(ren, font, 10.0f, (float)(app->win_h - STATUS_H) + 4.0f, line,
               strlen(line), fg);
@@ -2196,7 +2243,7 @@ static void draw_toolbar(SDL_Renderer *ren, TTF_Font *font, App *app)
 
     if (font) {
         TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
-        TTF_SetFontSize(font, 11.5f);
+        ui_font_size(font, 11.5f);
         float inner_x = tl.search.x + 10.0f;
         float avail = tl.search.w - 38.0f;
         if (avail < 10.0f)
@@ -2234,7 +2281,7 @@ static void draw_toolbar(SDL_Renderer *ren, TTF_Font *font, App *app)
         SDL_SetRenderClipRect(ren, NULL);
         if (app->search[0]) {
             SDL_Color xc = { 156, 168, 190, 255 };
-            TTF_SetFontSize(font, 11.0f);
+            ui_font_size(font, 11.0f);
             float tw = measure_text(font, "x", 1);
             draw_text(ren, font, tl.clear.x + (tl.clear.w - tw) / 2.0f,
                       tl.clear.y + 2.0f, "x", 1, xc);
@@ -2265,7 +2312,7 @@ static void draw_toolbar(SDL_Renderer *ren, TTF_Font *font, App *app)
             }
             const char *lab = toolbar_btn_label((ToolbarAction)a);
             TTF_SetFontStyle(font, TTF_STYLE_BOLD);
-            TTF_SetFontSize(font, 10.5f);
+            ui_font_size(font, 10.5f);
             float lw = measure_text(font, lab, strlen(lab));
             SDL_Color lc = active ? (SDL_Color){ 228, 246, 252, 255 }
                                   : (SDL_Color){ 198, 208, 226, 255 };
@@ -2417,7 +2464,6 @@ static void draw_frame(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
      * sopra a tutto il resto del grafo. */
     float label_pt = LABEL_PT * (float)v->zoom;
     if (font && v->zoom >= LABEL_MIN_ZOOM) {
-        TTF_SetFontSize(font, label_pt);
         for (size_t i = 0; i < m->sc.anchor_count; i++) {
             const RenderAnchor *a = &m->sc.anchors[i];
             double y0, y1, x1;
@@ -2689,6 +2735,26 @@ static void handle_key(const SDL_KeyboardEvent *k, Model *m, App *app,
     view_clamp(v, m->sc.extent_x, m->sc.extent_y);
 }
 
+static bool app_sync_display(SDL_Window *win, SDL_Renderer *ren, Model *m,
+                             App *app, bool *dragging, bool *moved)
+{
+    float old_scale = dpi.scale;
+    if (!sync_display(win, ren))
+        return false;
+    if (dpi.scale != old_scale) {
+        if (dragging && *dragging) {
+            *dragging = false;
+            *moved = true;
+        }
+        label_cache_clear(app);
+        prepare_graph_labels(&m->sc, app->font);
+    }
+    app->win_w = dpi.width;
+    app->win_h = dpi.height;
+    app_resize(m, app);
+    return true;
+}
+
 int main(int argc, char **argv)
 {
     Options opt;
@@ -2732,18 +2798,32 @@ int main(int argc, char **argv)
     }
 
     bool headless = opt.headless || opt.screenshot != NULL || opt.frames > 0;
-    if (headless)
+    if (headless) {
         SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+        headless_scale = 1.0f;
+        const char *sim = SDL_getenv("GITGRAPH_HEADLESS_SCALE");
+        if (sim) {
+            char *end;
+            float scale = strtof(sim, &end);
+            if (*end || !isfinite(scale) || scale < 1.0f || scale > 4.0f) {
+                fprintf(stderr, "GITGRAPH_HEADLESS_SCALE: valore non valido\n");
+                return 2;
+            }
+            headless_scale = scale;
+        }
+    }
+#ifdef _WIN32
+    SDL_SetHint("SDL_WINDOWS_DPI_AWARENESS", "permonitorv2");
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         return 1;
     }
 
-    int win_w = opt.width, win_h = opt.height;
-    SDL_Window *win = SDL_CreateWindow("gitgraph", win_w, win_h,
-                                       SDL_WINDOW_RESIZABLE);
+    SDL_Window *win = SDL_CreateWindow("gitgraph", opt.width, opt.height,
+                                       SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     SDL_Renderer *ren = win ? SDL_CreateRenderer(win, NULL) : NULL;
-    if (!win || !ren) {
+    if (!win || !ren || !sync_display(win, ren)) {
         fprintf(stderr, "finestra/renderer: %s\n", SDL_GetError());
         if (ren)
             SDL_DestroyRenderer(ren);
@@ -2756,13 +2836,13 @@ int main(int argc, char **argv)
     TTF_Font *font = NULL;
     if (TTF_Init()) {
         if (opt.font) {
-            font = TTF_OpenFont(opt.font, LABEL_PT);
+            font = TTF_OpenFont(opt.font, LABEL_PT * dpi.scale);
             if (!font)
                 fprintf(stderr, "font non caricabile (%s): %s\n", opt.font,
                         SDL_GetError());
         } else {
             for (size_t i = 0; g_font_candidates[i] && !font; i++)
-                font = TTF_OpenFont(g_font_candidates[i], LABEL_PT);
+                font = TTF_OpenFont(g_font_candidates[i], LABEL_PT * dpi.scale);
         }
         if (!font)
             fprintf(stderr,
@@ -2796,7 +2876,7 @@ int main(int argc, char **argv)
     } else if (headless)
         repo_owned = xstrdup(".");
     else
-        repo_owned = run_start_screen(win, ren, font, &win_w, &win_h, NULL);
+        repo_owned = run_start_screen(win, ren, font, NULL);
 
     if (!repo_owned)
         goto cleanup; /* finestra chiusa dalla schermata iniziale */
@@ -2813,7 +2893,7 @@ int main(int argc, char **argv)
         }
         snprintf(start_error, sizeof start_error, "%.511s", err);
         char *retry =
-            run_start_screen(win, ren, font, &win_w, &win_h, start_error);
+            run_start_screen(win, ren, font, start_error);
         if (!retry)
             goto cleanup;
         free(repo_owned);
@@ -2827,11 +2907,11 @@ int main(int argc, char **argv)
     app.sel_branch = NO_IDX;
     app.filter_branch = NO_IDX;
     app.view.zoom = 1.0;
-    app.win_w = win_w;
-    app.win_h = win_h;
+    sync_display(win, ren);
+    app.win_w = dpi.width;
+    app.win_h = dpi.height;
     app.font = font;
     prepare_graph_labels(&m.sc, font);
-    SDL_GetWindowSizeInPixels(win, &app.win_w, &app.win_h);
     app_resize(&m, &app);
     if (!app_prepare(&m, &app, &opt, prep_err, sizeof prep_err)) {
         if (headless) {
@@ -2861,10 +2941,13 @@ int main(int argc, char **argv)
             }
             if (!running)
                 break;
-            SDL_GetWindowSizeInPixels(win, &app.win_w, &app.win_h);
-            app_resize(&m, &app);
+            if (!app_sync_display(win, ren, &m, &app, NULL, NULL)) {
+                rc = 1;
+                goto cleanup;
+            }
             draw_frame(ren, font, &m, &app);
-            SDL_RenderPresent(ren);
+            if (!opt.screenshot)
+                SDL_RenderPresent(ren);
         }
         if (opt.screenshot) {
             SDL_Surface *shot = SDL_RenderReadPixels(ren, NULL);
@@ -2886,16 +2969,33 @@ int main(int argc, char **argv)
         bool moved = false;
         float down_x = 0, down_y = 0, last_x = 0, last_y = 0;
 
-        SDL_GetWindowSizeInPixels(win, &app.win_w, &app.win_h);
-        app_resize(&m, &app);
-        draw_frame(ren, font, &m, &app);
-        SDL_RenderPresent(ren);
+        if (app_sync_display(win, ren, &m, &app, &dragging, &moved)) {
+            draw_frame(ren, font, &m, &app);
+            SDL_RenderPresent(ren);
+        }
 
         while (running) {
             SDL_Event ev;
             if (!SDL_WaitEvent(&ev))
                 break;
             do {
+                switch (ev.type) {
+                case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+                case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+                case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+                case SDL_EVENT_WINDOW_RESIZED:
+                case SDL_EVENT_WINDOW_RESTORED:
+                    /* Prima dei click eventualmente gia' nella stessa coda. */
+                    app_sync_display(win, ren, &m, &app, &dragging, &moved);
+                    continue;
+                case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                case SDL_EVENT_MOUSE_BUTTON_UP:
+                case SDL_EVENT_MOUSE_MOTION:
+                case SDL_EVENT_MOUSE_WHEEL:
+                    if (!SDL_ConvertEventToRenderCoordinates(ren, &ev))
+                        continue;
+                    break;
+                }
                 if (ev.type == SDL_EVENT_QUIT)
                     running = false;
                 else if (ev.type == SDL_EVENT_TEXT_INPUT) {
@@ -2963,8 +3063,8 @@ int main(int argc, char **argv)
                     view_clamp(&app.view, m.sc.extent_x, m.sc.extent_y);
                 }
             } while (SDL_PollEvent(&ev));
-            SDL_GetWindowSizeInPixels(win, &app.win_w, &app.win_h);
-            app_resize(&m, &app);
+            if (!app_sync_display(win, ren, &m, &app, &dragging, &moved))
+                continue;
             draw_frame(ren, font, &m, &app);
             SDL_RenderPresent(ren);
         }
