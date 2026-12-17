@@ -13,8 +13,7 @@
  *
  * Il disegno vero e proprio e' qui; la geometria della scena (corsie, righe,
  * archi, blocchi dei branch, ancore dei tag) e la ricerca sotto il puntatore
- * sono in render.c, senza SDL. Questa fase non scrive sul repository: legge e
- * disegna.
+ * sono in render.c, senza SDL. Solo Update/F5 richiede fetch e pull.
  *
  * Comandi: click sinistro su un commit, su un blocco branch o su un'etichetta
  * tag per selezionare, click nel vuoto per deselezionare, C per copiare
@@ -150,6 +149,8 @@ typedef struct {
     const char *repo;     /* per F5: ricaricare lo stesso repository */
     char *repo_owned;     /* copia di repo, sostituibile con un drag&drop */
     char notice[256];     /* ultimo messaggio (percorso non valido, ecc.) */
+    SDL_Thread *update;
+    char update_error[256]; /* letto dalla GUI solo dopo SDL_WaitThread */
     char search[128];     /* testo del campo di ricerca della toolbar */
     bool search_focus;    /* true: il campo di ricerca riceve il testo */
     size_t *search_hits;  /* commit dei risultati della ricerca messaggi */
@@ -227,12 +228,12 @@ static void print_help(void)
            "comandi: click sinistro = seleziona, C = copia l'hash, Tab =\n"
            "         pannello, Esc = deseleziona (poi esce), R = senza remoti,\n"
            "         B = antenati del branch selezionato (di nuovo: tutti),\n"
-           "         A = azzera selezione e filtri, F5 = ricarica il repo,\n"
+           "         A = azzera selezione e filtri, F5 = fetch, pull --ff-only e ricarica,\n"
            "         F3/Shift+F3 o Invio = risultato di ricerca successivo/\n"
            "         precedente,\n"
            "         frecce/rotella = scorrimento, Ctrl+rotella = zoom\n"
-           "toolbar: campo ricerca (Invio per cercare), -, +, 1:1, Agg, Dett,\n"
-           "         Loc, Azz; risultati cliccabili nel pannello\n");
+           "toolbar: campo ricerca (Invio per cercare), -, +, 1:1, Update,\n"
+           "         Details, Local, Default; risultati cliccabili nel pannello\n");
 }
 
 static double view_margin_x(const View *v)
@@ -1173,9 +1174,8 @@ static void app_reset(Model *m, App *app)
     scene_rebuild(m, app);
 }
 
-/* F5: rilegge il repository e ricostruisce modello, layout e scena. Il filtro
- * per nome sopravvive se il branch esiste ancora; la selezione no (gli indici
- * dei commit cambiano). */
+/* Dopo Update ricostruisce modello, layout e scena. Ripristina filtro e
+ * selezione per nome o hash quando ancora disponibili. */
 static bool app_reload(Model *m, App *app)
 {
     char *keep = NULL;
@@ -1232,6 +1232,36 @@ static bool app_reload(Model *m, App *app)
     free(old_hash);
     app->notice[0] = '\0';
     return true;
+}
+
+/* Durante il lavoro il percorso resta di proprieta' di App. Un eventuale
+ * cambio repository viene rimandato fino alla chiusura del thread. */
+static int SDLCALL update_worker(void *data)
+{
+    App *app = data;
+    return gitdata_update(app->repo, app->update_error, sizeof app->update_error) ? 0 : 1;
+}
+
+static void start_update(App *app)
+{
+    if (app->update)
+        return;
+    app->update = SDL_CreateThread(update_worker, "git-update", app);
+    if (!app->update)
+        snprintf(app->notice, sizeof app->notice, "Update: %.240s", SDL_GetError());
+}
+
+static void finish_update(Model *m, App *app)
+{
+    int result;
+    SDL_WaitThread(app->update, &result);
+    app->update = NULL;
+    /* Anche dopo un pull rifiutato, il fetch puo' aver aggiornato i remoti. */
+    if (app_reload(m, app))
+        snprintf(app->notice, sizeof app->notice, "%s",
+                 result ? app->update_error : "Fetch e pull completati");
+    if (result)
+        fprintf(stderr, "%s\n", app->update_error);
 }
 
 static void app_select_commit(Model *m, App *app, size_t commit)
@@ -2082,12 +2112,11 @@ static void draw_status(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
         snprintf(filt, sizeof filt, "antenati: %s",
                  m->hist.branches[app->filter_branch].name);
     char line[768];
-    const char *notice = app->notice[0] ? app->notice : "";
+    const char *notice = app->update ? "Fetch e pull in corso..." : app->notice;
     snprintf(line, sizeof line,
-             "commit visibili: %zu   corsie: %zu   filtro: %s   "
-             "selezione: %s%s%s",
-             m->sc.dot_count, m->sc.lane_count, filt, sel,
-             notice[0] ? "   |   " : "", notice);
+             "%s%scommit visibili: %zu   corsie: %zu   filtro: %s   selezione: %s",
+             notice, notice[0] ? "   |   " : "",
+             m->sc.dot_count, m->sc.lane_count, filt, sel);
     if (!font)
         return;
     ui_font_size(font, STATUS_PT);
@@ -2123,12 +2152,13 @@ static float toolbar_btn_w(ToolbarAction a)
     case TB_ZOOM_IN:
         return 30.0f;
     case TB_ZOOM_RESET:
-    case TB_RELOAD:
-    case TB_LOCAL:
-    case TB_RESET:
         return 42.0f;
+    case TB_LOCAL:
+        return 58.0f;
+    case TB_RELOAD:
+    case TB_RESET:
     case TB_PANEL:
-        return 48.0f;
+        return 70.0f;
     default:
         return 0.0f;
     }
@@ -2140,10 +2170,10 @@ static const char *toolbar_btn_label(ToolbarAction a)
     case TB_ZOOM_OUT: return "-";
     case TB_ZOOM_IN: return "+";
     case TB_ZOOM_RESET: return "1:1";
-    case TB_RELOAD: return "Agg";
-    case TB_PANEL: return "Dett";
-    case TB_LOCAL: return "Loc";
-    case TB_RESET: return "Azz";
+    case TB_RELOAD: return "Update";
+    case TB_PANEL: return "Details";
+    case TB_LOCAL: return "Local";
+    case TB_RESET: return "Default";
     default: return "";
     }
 }
@@ -2219,6 +2249,47 @@ static ToolbarAction toolbar_hit(const ToolbarLayout *tl, const App *app,
     return TB_NONE;
 }
 
+static void draw_toolbar_tip(SDL_Renderer *ren, TTF_Font *font, App *app,
+                             const ToolbarLayout *tl)
+{
+    if (headless_scale || SDL_GetMouseFocus() != SDL_GetRenderWindow(ren))
+        return;
+    float x, y;
+    if (SDL_GetMouseState(&x, &y) & SDL_BUTTON_LMASK)
+        return;
+    float mx, my;
+    if (!SDL_RenderCoordinatesFromWindow(ren, x, y, &mx, &my))
+        return;
+    ToolbarAction action = toolbar_hit(tl, app, mx, my);
+    const char *tip;
+    switch (action) {
+    case TB_CLEAR: tip = "Cancella la ricerca"; break;
+    case TB_ZOOM_OUT: tip = "Riduci lo zoom (-)"; break;
+    case TB_ZOOM_IN: tip = "Aumenta lo zoom (+)"; break;
+    case TB_ZOOM_RESET: tip = "Riporta lo zoom al 100%"; break;
+    case TB_RELOAD: tip = "Resincronizza il repository (F5)"; break;
+    case TB_PANEL: tip = app->panel_on ? "Nascondi i dettagli (Tab)"
+                                       : "Mostra i dettagli (Tab)"; break;
+    case TB_LOCAL: tip = app->filter == FILTER_LOCAL ? "Mostra anche i rami remoti (R)"
+                                                    : "Nascondi i rami remoti (R)"; break;
+    case TB_RESET: tip = "Azzera ricerca, selezione e filtri"; break;
+    default: return;
+    }
+    ui_font_size(font, 12.0f);
+    /* A DPI frazionari sommare e sottrarre il padding puo' far perdere
+     * una frazione di pixel e attivare i puntini anche se il testo entra. */
+    float text_w = fminf(ceilf(measure_text(font, tip, strlen(tip))),
+                         app->win_w - 28.0f);
+    float w = text_w + 20.0f;
+    SDL_FRect b = action == TB_CLEAR ? tl->clear : tl->btn[action];
+    float left = fmaxf(4, fminf(b.x + (b.w - w) / 2, app->win_w - w - 4));
+    float top = TOOLBAR_H + 3.0f;
+    SDL_SetRenderDrawColor(ren, 24, 27, 36, 255);
+    fill_round_rect(ren, left, top, w, 28, 5);
+    draw_text_fit(ren, font, left + 10, top + 6, tip, strlen(tip), text_w,
+                  (SDL_Color){ 244, 247, 252, 255 });
+}
+
 static void draw_toolbar(SDL_Renderer *ren, TTF_Font *font, App *app)
 {
     ToolbarLayout tl = toolbar_layout(app->win_w);
@@ -2290,7 +2361,8 @@ static void draw_toolbar(SDL_Renderer *ren, TTF_Font *font, App *app)
         for (int a = TB_ZOOM_OUT; a <= TB_RESET; a++) {
             if (!tl.vis[a])
                 continue;
-            bool active = (a == TB_PANEL && app->panel_on) ||
+            bool active = (a == TB_RELOAD && app->update) ||
+                          (a == TB_PANEL && app->panel_on) ||
                           (a == TB_LOCAL &&
                            app->filter != FILTER_NONE);
             if (active) {
@@ -2320,6 +2392,7 @@ static void draw_toolbar(SDL_Renderer *ren, TTF_Font *font, App *app)
                       tl.btn[a].y + 7.0f, lab, strlen(lab), lc);
         }
         TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
+        draw_toolbar_tip(ren, font, app, &tl);
     }
 }
 
@@ -2566,7 +2639,7 @@ static void handle_toolbar_click(Model *m, App *app, SDL_Window *win,
         app_resize(m, app);
         break;
     case TB_RELOAD:
-        app_reload(m, app);
+        start_update(app);
         break;
     case TB_PANEL:
         app->panel_on = !app->panel_on;
@@ -2859,6 +2932,7 @@ int main(int argc, char **argv)
     memset(&app, 0, sizeof app);
     char *repo_owned = NULL;
     char *queued_root = NULL; /* ultimo drop: applicato a DROP_COMPLETE */
+    bool drop_ready = false;
     char start_error[512] = "";
     char prep_err[256] = "";
     bool model_ok = false;
@@ -2975,8 +3049,12 @@ int main(int argc, char **argv)
         }
 
         while (running) {
-            SDL_Event ev;
-            if (!SDL_WaitEvent(&ev))
+            SDL_Event ev = {0};
+            if (app.update) {
+                /* Niente polling a riposo; durante la rete la GUI resta attiva. */
+                if (!SDL_WaitEventTimeout(&ev, 100))
+                    ev.type = 0;
+            } else if (!SDL_WaitEvent(&ev))
                 break;
             do {
                 switch (ev.type) {
@@ -3004,8 +3082,9 @@ int main(int argc, char **argv)
                         app.notice[0] = '\0';
                     }
                 } else if (ev.type == SDL_EVENT_KEY_DOWN) {
-                    if (ev.key.key == SDLK_F5 && !app.search_focus) {
-                        app_reload(&m, &app);
+                    if (ev.key.key == SDLK_F5) {
+                        if (!ev.key.repeat)
+                            start_update(&app);
                     } else {
                         handle_key(&ev.key, &m, &app, win, &running);
                     }
@@ -3020,11 +3099,14 @@ int main(int argc, char **argv)
                     if (root) {
                         free(queued_root);
                         queued_root = root;
+                        drop_ready = false;
                     }
                 } else if (ev.type == SDL_EVENT_DROP_COMPLETE) {
                     dragging = false;
                     moved = false;
-                    if (queued_root) {
+                    if (queued_root && app.update) {
+                        drop_ready = true;
+                    } else if (queued_root) {
                         app_open_repo(&m, &app, win, font, queued_root);
                         free(queued_root);
                         queued_root = NULL;
@@ -3063,6 +3145,15 @@ int main(int argc, char **argv)
                     view_clamp(&app.view, m.sc.extent_x, m.sc.extent_y);
                 }
             } while (SDL_PollEvent(&ev));
+            if (app.update && SDL_GetThreadState(app.update) == SDL_THREAD_COMPLETE) {
+                finish_update(&m, &app);
+                if (drop_ready && queued_root) {
+                    app_open_repo(&m, &app, win, font, queued_root);
+                    free(queued_root);
+                    queued_root = NULL;
+                    drop_ready = false;
+                }
+            }
             if (!app_sync_display(win, ren, &m, &app, &dragging, &moved))
                 continue;
             draw_frame(ren, font, &m, &app);
@@ -3071,6 +3162,8 @@ int main(int argc, char **argv)
     }
 
 cleanup:
+    if (app.update)
+        SDL_WaitThread(app.update, NULL);
     if (app.search_focus && win)
         SDL_StopTextInput(win);
     app.search_focus = false;

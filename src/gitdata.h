@@ -1,7 +1,7 @@
-/* gitdata.h - lettura in sola lettura della storia di un repository Git.
+/* gitdata.h - lettura della storia e aggiornamento esplicito di un repository Git.
  *
  * Tutta l'acquisizione passa da processi `git` esterni (nessuna shell, nessuna
- * libgit2) e non esegue mai operazioni di scrittura sul repository.
+ * libgit2). Solo gitdata_update() richiede modifiche al repository.
  * Gli hash sono conservati completi come identificatori interni.
  */
 #ifndef GG_GITDATA_H
@@ -91,6 +91,9 @@ typedef struct {
  * corrente). In caso di errore ritorna false e scrive in err (se non NULL)
  * un messaggio leggibile. Su successo va liberato con gitdata_free(). */
 bool gitdata_load(GitData *out, const char *path, char *err, size_t err_size);
+
+/* Solo su richiesta dell'utente: fetch e pull fast-forward del branch corrente. */
+bool gitdata_update(const char *repo, char *err, size_t err_size);
 void gitdata_free(GitData *data);
 
 /* Indice del commit con quell'hash, o SIZE_MAX se assente. O(1): usa la mappa

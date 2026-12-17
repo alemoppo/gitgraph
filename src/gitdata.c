@@ -554,6 +554,38 @@ static void first_line(const char *s, char *dst, size_t dst_size)
         snprintf(dst, dst_size, "errore sconosciuto");
 }
 
+bool gitdata_update(const char *repo, char *err, size_t err_size)
+{
+    const char *fetch[] = { "-C", repo, "fetch", "--quiet", NULL };
+    const char *pull[] = { "-C", repo, "pull", "--quiet", "--no-rebase",
+                           "--ff-only", "--no-autostash", NULL };
+    StrBuf so, se;
+    sb_init(&so);
+    sb_init(&se);
+    bool ok = true;
+    for (int step = 0; step < 2; ++step) {
+        int code;
+        char detail[1024] = "";
+        sb_clear(&so);
+        sb_clear(&se);
+        bool ran = run_git(step ? pull : fetch, &so, &se, &code, detail, sizeof detail);
+        if (!ran || code != 0) {
+            if (ran) {
+                const char *msg = se.len ? se.data : so.data;
+                /* Git antepone talvolta piu' righe di suggerimenti. */
+                const char *fatal = msg ? strstr(msg, "\nfatal: ") : NULL;
+                first_line(fatal ? fatal + 1 : msg, detail, sizeof detail);
+            }
+            set_err(err, err_size, "%s: %s", step ? "Pull" : "Fetch", detail);
+            ok = false;
+            break;
+        }
+    }
+    sb_free(&so);
+    sb_free(&se);
+    return ok;
+}
+
 /* ---------- parsing ---------- */
 
 static void strip_trailing_newlines(char *s)

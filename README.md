@@ -1,10 +1,11 @@
 # gitgraph
 
-Visualizzatore **in sola lettura** della storia di un repository Git,
+Visualizzatore della storia di un repository Git,
 ispirato al Revision Graph di TortoiseSVN. C11 + SDL3/SDL3_ttf, Windows.
 
-Il programma non scrive mai sul repository: legge la storia tramite processi
-`git` esterni (senza shell, senza libgit2) e non accede alla rete.
+L'apertura e la consultazione sono in sola lettura. **Update (F5)** richiede
+esplicitamente a Git di contattare il remoto e aggiornare il branch corrente
+e i file di lavoro. I comandi usano processi `git` esterni, senza shell.
 
 ## Stato
 
@@ -36,7 +37,7 @@ Il programma non scrive mai sul repository: legge la storia tramite processi
 ## Struttura
 
     src/util.h/.c      helper (allocazione, stringhe, esecuzione processi)
-    src/gitdata.h/.c   lettura in sola lettura: commit e riferimenti
+    src/gitdata.h/.c   lettura di commit e riferimenti, fetch e pull espliciti
     src/config.h/.c    configurazione: parser di graph.cfg (wildcard, validazione)
     src/history.h/.c   modello dei branch dedotto dalla storia
     src/layout.h/.c    disposizione del grafo (corsie, righe, archi; commit)
@@ -446,8 +447,8 @@ Cosa si vede:
   branch locali, tag o HEAD; i blocchi dei branch remoti spariscono). Con un
   branch
   selezionato, B mostra solo la storia ancestrale della sua punta (premuto di
-  nuovo torna alla vista intera). A azzera selezione e filtri. F5 ricarica il
-  repository. Il filtro e' solo una maschera di commit visibili: righe e corsie
+  nuovo torna alla vista intera). A azzera selezione e filtri.
+  Il filtro e' solo una maschera di commit visibili: righe e corsie
   si compattano senza buchi (le righe proprie dei blocchi branch restano
   inserite sotto i commit visibili) e gli archi con un estremo nascosto vengono
   scartati, ma Layout e History non cambiano.
@@ -456,11 +457,23 @@ Comandi: frecce per scorrere, PagSu/PagGiu di una schermata, Home/Fine,
 `+`/`-` per lo zoom, `0` per tornare all'inizio, ESC per deselezionare (poi
 uscire); rotella del mouse per scorrere, Ctrl+rotella per lo zoom,
 trascinamento col tasto sinistro per spostare la vista. Click sinistro per
-selezionare, Tab per il pannello, C per copiare l'hash, R/B/A/F5 per i filtri.
+selezionare, Tab per il pannello, C per copiare l'hash, R/B/A per i filtri.
 Il disegno e' cullato sulle righe visibili, cosi' un repository grande resta
 scorrevole.
 
-Il repository non deve contenere ne' l'eseguibile ne' le DLL: e' un input.
+Passando il mouse sui pulsanti della toolbar appare una breve descrizione.
+**Details** apre e chiude il pannello, **Local** alterna la vista locale e
+quella completa, **Default** cancella ricerca, selezione e filtri. `1:1`
+riporta lo zoom al 100%.
+
+**Update** o **F5** esegue `git fetch` e, se riesce, `git pull --no-rebase
+--ff-only --no-autostash` in background, poi rilegge il grafo anche in caso
+di errore. Usa il remoto e il branch di tracking configurati in Git. Se le
+storie divergono, Git rifiuta il pull senza creare un merge. La barra di
+stato mostra l'esito. Durante l'operazione le ulteriori richieste di Update
+sono ignorate; il cambio repository e la chiusura attendono la fine di Git.
+
+Il repository non deve contenere ne' l'eseguibile ne' le DLL.
 Avviando `gitgraph.exe` senza argomenti si apre una schermata iniziale con
 `Seleziona cartella` e con la possibilita' di trascinare una cartella sulla
 finestra. Con un argomento si apre direttamente il repository:
@@ -476,7 +489,7 @@ segnala l'errore. Se il carico fallisce, la schermata
 iniziale mostra l'errore e permette di riprovare (in modalita' headless,
 invece, l'errore termina il programma). Durante il disegno, un altro
 repository trascinato sulla finestra sostituisce quello aperto; `F5`
-ricarica sempre quello corrente. Se vengono trascinati piu' file insieme,
+aggiorna sempre quello corrente. Se vengono trascinati piu' file insieme,
 nella schermata iniziale vale il primo percorso valido, durante il disegno
 l'ultimo. Le opzioni `--select` e `--filter` si
 applicano al repository scelto: se non sono valide, in modalita' interattiva
