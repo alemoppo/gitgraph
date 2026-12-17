@@ -39,6 +39,10 @@
 /* SDL_main.h converte argv in UTF-8 su Windows: gui_repo_root() si aspetta
  * UTF-8, quindi senza questo include un percorso con accenti passato da CLI
  * verrebbe interpretato con la code page ANSI. */
+#ifdef _WIN32
+/* winmain.c e' l'entry point del sottosistema Windows e chiama main(). */
+#define SDL_MAIN_HANDLED
+#endif
 #include <SDL3/SDL_main.h>
 #include <SDL3_ttf/SDL_ttf.h>
 

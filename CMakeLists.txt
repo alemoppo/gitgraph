@@ -229,7 +229,10 @@ if(GG_GUI_OK)
     # gui_open.c contiene i servizi di apertura (callback del selettore e
     # normalizzazione dei percorsi) ed e' compilato sia nella GUI sia nel test
     # headless, cosi' le correzioni restano coperte senza aprire finestre.
-    add_executable(gitgraph src/gui_main.c src/gui_open.c)
+    add_executable(gitgraph src/gui_main.c src/gui_open.c src/winmain.c)
+    # Sottosistema grafico: nessuna console nera all'avvio. Gli output dei
+    # comandi headless restano utilizzabili quando stdout/stderr sono rediretti.
+    set_target_properties(gitgraph PROPERTIES WIN32_EXECUTABLE TRUE)
     if(MSVC)
         target_sources(gitgraph PRIVATE src/gitgraph.manifest)
     else()

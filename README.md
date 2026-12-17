@@ -90,7 +90,9 @@ SDL3_ttf non si trovano, `gitgraph` non viene creato e i test restano quelli
 headless. Si puo' disattivare con `-DGG_BUILD_GUI=OFF`. Dopo la build le DLL
 importate (SDL3, SDL3_ttf e le loro dipendenze) vengono copiate accanto
 all'eseguibile, cosi' funziona anche senza la directory dei binari di SDL nel
-PATH.
+PATH. Su Windows l'eseguibile usa il sottosistema grafico: all'avvio non apre
+una finestra console. In headless gli argomenti Unicode arrivano in UTF-8 e
+stdout/stderr restano redirigibili.
 
 ## Eseguibile precompilato (bin/)
 
