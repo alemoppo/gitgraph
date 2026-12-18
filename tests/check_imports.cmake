@@ -1,0 +1,12 @@
+execute_process(COMMAND "${OBJDUMP}" -p "${EXE}" OUTPUT_VARIABLE pe
+                COMMAND_ERROR_IS_FATAL ANY)
+string(REGEX MATCHALL "DLL Name: [^\r\n]+" imports "${pe}")
+if(NOT imports)
+    message(FATAL_ERROR "Impossibile leggere le DLL importate")
+endif()
+foreach(entry IN LISTS imports)
+    string(TOLOWER "${entry}" entry)
+    if(NOT entry MATCHES "^dll name: (advapi32|comdlg32|dwrite|gdi32|imm32|kernel32|msvcrt|ole32|oleaut32|rpcrt4|setupapi|shell32|user32|usp10|version|winmm|ucrtbase|api-ms-win-crt-[a-z0-9-]+)\\.dll$")
+        message(FATAL_ERROR "Import da verificare: ${entry}")
+    endif()
+endforeach()

@@ -24,12 +24,11 @@ provare senza aprire una finestra:
 
     gitgraph.exe --headless --screenshot prova.bmp [percorso-repo]
 
-## Perche' le DLL e non un solo .exe
+## Alternativa senza DLL
 
-Staticizzare SDL3, SDL3_ttf, FreeType e HarfBuzz richiederebbe una build
-statica custom delle dipendenze (alcune sono LGPL); il bundling delle DLL e'
-il modo standard e piu' semplice. Le DLL sono versionate insieme
-all'eseguibile. `gitgraph.exe` non e' firmato: al primo avvio SmartScreen puo'
+Questa cartella contiene la distribuzione dinamica. Per creare un solo
+eseguibile usare `GG_PORTABLE=ON` come indicato nel README principale.
+`gitgraph.exe` non e' firmato: al primo avvio SmartScreen puo'
 chiedere conferma.
 
 ## Licenze

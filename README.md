@@ -94,15 +94,52 @@ PATH. Su Windows l'eseguibile usa il sottosistema grafico: all'avvio non apre
 una finestra console. In headless gli argomenti Unicode arrivano in UTF-8 e
 stdout/stderr restano redirigibili.
 
-## Eseguibile precompilato (bin/)
+## Versione portatile: un solo gitgraph.exe
+
+Per Windows x64, da un terminale con MSYS2 MINGW64, GCC/G++, CMake, Ninja
+e Git nel PATH. Alla prima configurazione servono Internet e spazio per
+compilare i sorgenti delle librerie. Le versioni e gli SHA-256 sono in
+`cmake/portable.cmake`. Usare una directory distinta dalla build con DLL.
+
+    cmake -S . -B build-portable -G Ninja -DGG_PORTABLE=ON -DCMAKE_BUILD_TYPE=Release
+    cmake --build build-portable --parallel 4
+    ctest --test-dir build-portable --output-on-failure
+    cmake --install build-portable --component Portable --prefix build-portable/dist
+
+Per i colleghi basta copiare **`build-portable/dist/gitgraph.exe`**.
+Servono Windows 10/11 x64 e Git nel PATH. I font sono quelli di Windows.
+L'eseguibile non e' firmato: SmartScreen potrebbe chiedere conferma.
+Se si copia il file in un repository, Git potrebbe mostrarlo tra i file
+non tracciati. Per evitarlo si puo' usare `.git/info/exclude` oppure tenere
+l'eseguibile sul desktop e trascinarci sopra la cartella.
+
+### Distribuzione e licenze
+
+Conservare gli avvisi incorporati nell'eseguibile. Per leggerli da cmd:
+
+    gitgraph.exe --licenses > licenze.txt
+
+GitGraph e' MIT. La versione portatile usa SDL3 e SDL3_ttf (zlib),
+FreeType (scelta FTL), HarfBuzz (Old MIT) e i runtime MinGW/GCC
+(inclusa la GCC Runtime Library Exception). Non include Git o i font.
+Portions of this software are copyright (c) 2025 The FreeType Project
+(https://freetype.org). All rights reserved.
+
+SDL usa la conversione interna dei caratteri. HarfBuzz conserva il supporto
+FreeType senza GLib, Graphite2 o ICU. FreeType usa zlib interna, senza
+libpng, Brotli o bzip2: i font WOFF2 e le bitmap PNG incorporate nei font
+non sono supportati da questa build. Le licenze in `cmake/notices.cmake`
+si riferiscono a queste versioni e opzioni: ricontrollarle se cambiano
+librerie, configurazione o toolchain.
+
+## Eseguibile precompilato con DLL (bin/)
 
 La cartella `bin/` del repository contiene `gitgraph.exe` gia' compilato per
 Windows x64 (Release) con le DLL necessarie: SDL3, SDL3_ttf e le dipendenze
 transitive (FreeType, HarfBuzz, GLib, ...). Non serve installare SDL. Servono
 Windows 10/11 a 64 bit e **Git nel PATH** (Git non e' incluso); i testi delle
-licenze dei componenti sono in `bin/licenses/`. Le DLL sono incluse invece di
-linkare staticamente SDL3_ttf e le sue dipendenze, che richiederebbe una build
-statica custom (con componenti LGPL).
+licenze dei componenti sono in `bin/licenses/`. Questo pacchetto resta
+distinto dalla versione portatile.
 
 ## Configurazione: graph.cfg
 
@@ -396,7 +433,7 @@ passo di corsia e di riga, margini, zoom e scorrimento, e traduce in pixel.
 Cosa si vede:
 
 - **Commit**: un riquadro grigio con l'hash abbreviato per ogni commit, su
-  sfondo chiaro e con corsie distanziate. HEAD e' evidenziata in corallo, la
+  sfondo chiaro e con corsie distanziate. HEAD ha un bordo corallo spesso, la
   destinazione di un merge in blu; i commit anonimi (senza proprietario) hanno
   un riquadro grigio attenuato.
 - **Archi**: ogni riga ha un solo commit, quindi il gomito sta **su una riga**
@@ -443,7 +480,8 @@ Cosa si vede:
   selezione e si attiva con Tab. Mostra hash completo, autore, data, messaggio
   (a capo, max 12 righe), genitori abbreviati (\"merge\" se sono piu' d'uno),
   riferimenti, ramo proprietario con padre, stato, motivazione e padre
-  suggerito. C copia l'hash negli appunti; Esc prima deseleziona, poi esce.
+  suggerito. `C` copia il nome completo del branch selezionato oppure,
+  per un commit, l'hash completo. Esc prima deseleziona, poi esce.
   La barra di stato riporta commit visibili, corsie, filtro attivo e selezione.
 - **Filtri**: R nasconde i remoti (restano i soli commit raggiungibili da
   branch locali, tag o HEAD; i blocchi dei branch remoti spariscono). Con un
@@ -459,7 +497,7 @@ Comandi: frecce per scorrere, PagSu/PagGiu di una schermata, Home/Fine,
 `+`/`-` per lo zoom, `0` per tornare all'inizio, ESC per deselezionare (poi
 uscire); rotella del mouse per scorrere, Ctrl+rotella per lo zoom,
 trascinamento col tasto sinistro per spostare la vista. Click sinistro per
-selezionare, Tab per il pannello, C per copiare l'hash, R/B/A per i filtri.
+selezionare, Tab per il pannello, C per copiare nome o hash, R/B/A per i filtri.
 Il disegno e' cullato sulle righe visibili, cosi' un repository grande resta
 scorrevole.
 
@@ -467,6 +505,14 @@ Passando il mouse sui pulsanti della toolbar appare una breve descrizione.
 **Details** apre e chiude il pannello, **Local** alterna la vista locale e
 quella completa, **Default** cancella ricerca, selezione e filtri. `1:1`
 riporta lo zoom al 100%.
+
+**Current Pos** centra il commit corrente (`HEAD`) nell'area del grafo,
+conservando zoom e selezione. Se il filtro nasconde HEAD viene disattivato.
+La minimappa in alto a destra mostra l'intero grafo filtrato: il rettangolo
+blu indica la parte in vista, il rosso indica HEAD. Trascina il rettangolo
+blu con il tasto sinistro per spostare la vista o clicca altrove nella mappa
+per raggiungere quella zona. La minimappa resta visibile sotto il puntatore;
+si nasconde solo nelle viste molto piccole o senza commit.
 
 **Refresh** (`F5`) esegue `git fetch` in background e rilegge il grafo.
 Aggiorna i riferimenti remoti senza eseguire il pull o modificare i file
@@ -489,7 +535,9 @@ stato mostra l'esito. Durante l'operazione le richieste di Refresh e Update
 sono ignorate; il cambio repository e la chiusura attendono la fine di Git.
 
 Il repository non deve contenere ne' l'eseguibile ne' le DLL.
-Avviando `gitgraph.exe` senza argomenti si apre una schermata iniziale con
+Avviando `gitgraph.exe` senza argomenti la GUI cerca `.git` nella cartella
+dell'eseguibile e poi nelle cartelle superiori. Apre il repository piu'
+vicino, anche nei worktree. Se non lo trova si apre la schermata iniziale con
 `Seleziona cartella` e con la possibilita' di trascinare una cartella sulla
 finestra. Con un argomento si apre direttamente il repository:
 

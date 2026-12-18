@@ -14,6 +14,19 @@
 
 int main(int argc, char **argv);
 
+#ifdef GG_PORTABLE
+int print_licenses(void)
+{
+    HRSRC res = FindResourceW(NULL, MAKEINTRESOURCEW(101), MAKEINTRESOURCEW(10));
+    if (!res)
+        return 1;
+    DWORD size = SizeofResource(NULL, res);
+    HGLOBAL data = LoadResource(NULL, res);
+    const void *text = data ? LockResource(data) : NULL;
+    return !text || !size || fwrite(text, 1, size, stdout) != size;
+}
+#endif
+
 static char **arguments_utf8(int *out_count)
 {
     int argc = 0;

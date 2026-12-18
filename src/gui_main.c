@@ -1,7 +1,7 @@
 /* gui_main.c - finestra SDL3/SDL3_ttf sulla scena (fase 5/6).
  *
  * Uso: gitgraph [opzioni] [percorso-repo]
- *   senza percorso apre la schermata iniziale: selezione cartella o drag&drop;
+ *   senza percorso cerca il repo dell'exe, poi offre selezione o drag&drop;
  *   con percorso apre direttamente il repository (come gitgraph_dump).
  *   --font PERCORSO   font TrueType (default: un font di sistema)
  *   --width N         larghezza della finestra (default 1100)
@@ -17,7 +17,7 @@
  *
  * Comandi: click sinistro su un commit, su un blocco branch o su un'etichetta
  * tag per selezionare, click nel vuoto per deselezionare, C per copiare
- * l'hash completo, Tab per il pannello dei dettagli, Esc per deselezionare
+ * nome del ramo o hash, Tab per il pannello dei dettagli, Esc per deselezionare
  * (poi uscire); frecce per scorrere, PagSu/PagGiu di una schermata, Home/Fine,
  * "+"/"-" per lo zoom, "0"
  * per tornare all'inizio; rotella del mouse per scorrere, Ctrl+rotella per lo
@@ -112,6 +112,7 @@ typedef struct {
     double zoom;
     int width;  /* area del grafo (senza il pannello) */
     int height;
+    bool center_edges; /* consente di centrare anche la prima riga/corsia */
 } View;
 
 typedef struct {
@@ -120,6 +121,7 @@ typedef struct {
     History hist;
     Layout lay;
     Render sc;
+    SDL_Texture *overview;
 } Model;
 
 /* Cache delle texture di testo delle etichette, con politica LRU semplice:
@@ -217,16 +219,23 @@ static const char *const g_font_candidates[] = {
     NULL,
 };
 
+#ifdef GG_PORTABLE
+int print_licenses(void);
+#endif
+
 static void print_help(void)
 {
+#ifdef GG_PORTABLE
+    puts("gitgraph --licenses   licenze dei componenti inclusi");
+#endif
     printf("uso: gitgraph [--font PERCORSO] [--width N] [--height N]\n"
            "              [--headless] [--screenshot P] [--frames N]\n"
            "              [--select HASH|BRANCH]\n"
            "              [--search TESTO]\n"
            "              [--filter local|ancestors:BRANCH]\n"
            "              [--help] [percorso-repo]\n"
-           "  percorso-repo  se assente: schermata iniziale con selezione cartella\n"
-            "                 e drag&drop; in modalita' headless: directory corrente\n"
+           "  percorso-repo  se assente: repository dell'eseguibile o selezione cartella;\n"
+           "                 in modalita' headless: directory corrente\n"
            "  --select       seleziona un commit (hash o prefisso) o un branch;\n"
            "                 col filtro deve restare visibile, altrimenti errore\n"
            "  --search       come la ricerca della toolbar: branch, tag, hash o\n"
@@ -234,7 +243,7 @@ static void print_help(void)
            "                 messaggio/autore (almeno 2 caratteri)\n"
            "  --filter       vista filtrata: local (senza remoti) oppure\n"
            "                 ancestors:BRANCH (storia ancestrale del branch)\n"
-           "comandi: click sinistro = seleziona, C = copia l'hash, Tab =\n"
+           "comandi: click sinistro = seleziona, C = copia nome branch o hash, Tab =\n"
            "         pannello, Esc = deseleziona (poi esce), R = senza remoti,\n"
            "         B = antenati del branch selezionato (di nuovo: tutti),\n"
            "         A = azzera selezione e filtri, F5 = fetch e ricarica,\n"
@@ -242,7 +251,7 @@ static void print_help(void)
            "         precedente,\n"
            "         frecce/rotella = scorrimento, Ctrl+rotella = zoom\n"
            "toolbar: ricerca (Ctrl+F, Invio), -, +, 1:1, Refresh, Update (fetch e pull --ff-only),\n"
-           "         Details, Local, Default; risultati cliccabili nel pannello\n");
+           "         Details, Local, Current Pos (centra HEAD), Default\n");
 }
 
 static double view_margin_x(const View *v)
@@ -304,12 +313,20 @@ static void view_clamp(View *v, double extent_x, double extent_y)
         max_x = 0;
     if (max_y < 0)
         max_y = 0;
-    if (v->off_x < 0)
-        v->off_x = 0;
+    double min_x = 0, min_y = 0;
+    if (v->center_edges) {
+        min_x = -vis_x / 2;
+        min_y = (view_margin_y(v) - v->height / 2.0) / (ROW_H * v->zoom);
+        max_x = fmax(max_x, extent_x + min_x);
+        max_y = fmax(max_y, extent_y + min_y);
+        min_y = fmin(0, min_y);
+    }
+    if (v->off_x < min_x)
+        v->off_x = min_x;
     if (v->off_x > max_x)
         v->off_x = max_x;
-    if (v->off_y < 0)
-        v->off_y = 0;
+    if (v->off_y < min_y)
+        v->off_y = min_y;
     if (v->off_y > max_y)
         v->off_y = max_y;
 }
@@ -979,6 +996,7 @@ static bool app_open_repo(Model *m, App *app, SDL_Window *win, TTF_Font *font,
     app->filter = FILTER_NONE;
     app->filter_branch = NO_IDX;
     app->view.zoom = 1.0;
+    app->view.center_edges = false;
     app->view.off_x = 0;
     app->view.off_y = 0;
     app->search[0] = '\0';
@@ -1046,6 +1064,8 @@ static bool model_load(Model *m, const char *repo, char *err, size_t err_size)
 
 static void model_free(Model *m)
 {
+    if (m->overview)
+        SDL_DestroyTexture(m->overview);
     render_free(&m->sc);
     layout_free(&m->lay);
     history_free(&m->hist);
@@ -1145,6 +1165,11 @@ static void app_focus_commit(Model *m, App *app, size_t commit)
  * visibili: Layout e History restano intatti. */
 static void scene_rebuild(Model *m, App *app)
 {
+    if (m->overview) {
+        SDL_DestroyTexture(m->overview);
+        m->overview = NULL;
+    }
+    app->view.center_edges = false;
     render_free(&m->sc);
     bool *mask = NULL;
     RenderFilter f;
@@ -1182,6 +1207,30 @@ static void app_apply_filter(Model *m, App *app, FilterKind kind, size_t branch)
     scene_rebuild(m, app);
     if (app->sel_active && !render_has_commit(&m->sc, app->sel_commit))
         app_clear_selection(app);
+}
+
+static void center_head(Model *m, App *app)
+{
+    size_t ci = m->data.head_hash ? gitdata_find_commit(&m->data, m->data.head_hash) : NO_IDX;
+    if (ci == NO_IDX) {
+        snprintf(app->notice, sizeof app->notice, "Nessun commit HEAD");
+        return;
+    }
+    if (!render_has_commit(&m->sc, ci) && app->filter != FILTER_NONE) {
+        app_apply_filter(m, app, FILTER_NONE, NO_IDX);
+        snprintf(app->notice, sizeof app->notice, "Filtro rimosso per mostrare HEAD");
+    }
+    View *v = &app->view;
+    for (size_t i = 0; i < m->sc.dot_count; i++) {
+        const RenderDot *d = &m->sc.dots[i];
+        if (!d->head)
+            continue;
+        v->center_edges = true;
+        v->off_x = d->p.x - view_span_x(v) / 2;
+        v->off_y = d->p.y + (view_margin_y(v) - v->height / 2.0) / (ROW_H * v->zoom);
+        view_clamp(v, m->sc.extent_x, m->sc.extent_y);
+        return;
+    }
 }
 
 /* Tasto A: via selezione e filtri, vista intera. */
@@ -2165,6 +2214,7 @@ typedef enum {
     TB_UPDATE,
     TB_PANEL,
     TB_LOCAL,
+    TB_CURRENT,
     TB_RESET
 } ToolbarAction;
 
@@ -2185,6 +2235,8 @@ static float toolbar_btn_w(ToolbarAction a)
         return 42.0f;
     case TB_LOCAL:
         return 58.0f;
+    case TB_CURRENT:
+        return 92.0f;
     case TB_RELOAD:
     case TB_UPDATE:
     case TB_RESET:
@@ -2205,6 +2257,7 @@ static const char *toolbar_btn_label(ToolbarAction a)
     case TB_UPDATE: return "Update";
     case TB_PANEL: return "Details";
     case TB_LOCAL: return "Local";
+    case TB_CURRENT: return "Current Pos";
     case TB_RESET: return "Default";
     default: return "";
     }
@@ -2220,7 +2273,7 @@ static ToolbarLayout toolbar_layout(int win_w)
     for (int a = TB_ZOOM_OUT; a <= TB_RESET; a++)
         tl.vis[a] = true;
     static const int hide_order[] = { TB_ZOOM_RESET, TB_LOCAL, TB_RELOAD, TB_UPDATE,
-                                      TB_RESET,     TB_ZOOM_OUT, TB_ZOOM_IN };
+                                      TB_RESET, TB_ZOOM_OUT, TB_ZOOM_IN, TB_CURRENT };
     const float gap = 4.0f;
     float bw = 0.0f;
     int nbtn = 0;
@@ -2280,6 +2333,8 @@ static ToolbarAction toolbar_hit(const ToolbarLayout *tl, const App *app,
             return (ToolbarAction)a;
     return TB_NONE;
 }
+
+static bool overview_hit(const Model *m, const View *v, float x, float y);
 
 static void draw_node_tip(SDL_Renderer *ren, TTF_Font *font, const App *app,
                           const Model *m, float mx, float my)
@@ -2360,7 +2415,8 @@ static void draw_toolbar_tip(SDL_Renderer *ren, TTF_Font *font, App *app, const 
     if (!SDL_RenderCoordinatesFromWindow(ren, x, y, &mx, &my))
         return;
     if (my >= TOOLBAR_H) {
-        draw_node_tip(ren, font, app, m, mx, my);
+        if (!overview_hit(m, &app->view, mx, my))
+            draw_node_tip(ren, font, app, m, mx, my);
         return;
     }
     ToolbarAction action = toolbar_hit(tl, app, mx, my);
@@ -2377,6 +2433,7 @@ static void draw_toolbar_tip(SDL_Renderer *ren, TTF_Font *font, App *app, const 
     case TB_LOCAL: tip = app->filter == FILTER_LOCAL ? "Mostra anche i rami remoti (R)"
                                                     : "Nascondi i rami remoti (R)"; break;
     case TB_RESET: tip = "Azzera ricerca, selezione e filtri"; break;
+    case TB_CURRENT: tip = "Centra il commit corrente (HEAD)"; break;
     default: return;
     }
     ui_font_size(font, 12.0f);
@@ -2528,7 +2585,7 @@ static void draw_commit_card(SDL_Renderer *ren, TTF_Font *font, App *app,
         fill_round_rect(ren, box.x - 2.0f, box.y - 2.0f, box.w + 4.0f,
                         box.h + 4.0f, 4.0f * z + 1.0f);
     }
-    float bw = fmaxf(1.0f, z);
+    float bw = dot->head ? fmaxf(2.0f, 3.0f * z) : fmaxf(1.0f, z);
     SDL_SetRenderDrawColor(ren, style.br, style.bg, style.bb, dim ? 125 : 255);
     fill_round_rect(ren, box.x, box.y, box.w, box.h, 4.0f * z);
     SDL_SetRenderDrawColor(ren, style.fr, style.fg, style.fb, dim ? 150 : 255);
@@ -2550,6 +2607,164 @@ static void draw_commit_card(SDL_Renderer *ren, TTF_Font *font, App *app,
         draw_graph_text(ren, font, app, short_hash, &style, text_area, LABEL_PT * z,
                         dim ? 150 : 255);
     }
+}
+
+/* La miniatura usa una scala per asse. Lo stesso rettangolo di scena serve
+ * per disegnare l'albero e per proiettare i bordi della vista sul riquadro. */
+typedef struct {
+    double left, top, sx, sy;
+} MapScale;
+
+static SDL_FPoint map_point(MapScale s, double x, double y)
+{
+    return (SDL_FPoint){ (float)((x - s.left) * s.sx),
+                         (float)((y - s.top) * s.sy) };
+}
+
+static void map_node(SDL_Renderer *r, SDL_FPoint p, float w, float h)
+{
+    SDL_FRect rect = { p.x - w / 2, p.y - h / 2, w, h };
+    SDL_RenderFillRect(r, &rect);
+}
+
+/* La parte statica viene rasterizzata solo al cambio di scena o dimensioni.
+ * Un renderer separato evita di alterare scala DPI e clip del grafo. */
+static SDL_Texture *make_overview(SDL_Renderer *ren, const Render *sc,
+                                  MapScale s, int w, int h)
+{
+    SDL_Surface *surface = SDL_CreateSurface(w, h, SDL_PIXELFORMAT_RGBA32);
+    if (!surface)
+        return NULL;
+    SDL_Renderer *r = SDL_CreateSoftwareRenderer(surface);
+    if (!r) {
+        SDL_DestroySurface(surface);
+        return NULL;
+    }
+    SDL_SetRenderDrawColor(r, 252, 253, 255, 255);
+    SDL_RenderClear(r);
+    for (size_t i = 0; i < sc->line_count; i++) {
+        const RenderLine *line = &sc->lines[i];
+        SDL_FPoint pts[RENDER_MAX_POINTS];
+        for (size_t j = 0; j < line->n; j++)
+            pts[j] = map_point(s, line->pts[j].x, line->pts[j].y);
+        SDL_SetRenderDrawColor(r, 151, 167, 193, 255);
+        SDL_RenderLines(r, pts, (int)line->n);
+    }
+    float nw = fmaxf(2, fminf(10, (float)s.sx * 0.62f));
+    for (size_t i = 0; i < sc->block_count; i++) {
+        const RenderBranchBlock *b = &sc->blocks[i];
+        SDL_FPoint p = map_point(s, b->p.x, b->p.y);
+        SDL_SetRenderDrawColor(r, 45, 154, 90, 255);
+        SDL_RenderLine(r, p.x, map_point(s, b->p.x, b->row).y, p.x, p.y);
+        map_node(r, p, nw, 3);
+    }
+    SDL_SetRenderDrawColor(r, 215, 163, 30, 255);
+    for (size_t i = 0; i < sc->anchor_count; i++) {
+        const RenderAnchor *a = &sc->anchors[i];
+        map_node(r, map_point(s, a->p.x + RENDER_LABEL_DX + a->w / 2,
+                              a->p.y + a->slot), nw, 3);
+    }
+    const RenderDot *head = NULL;
+    for (size_t i = 0; i < sc->dot_count; i++) {
+        const RenderDot *d = &sc->dots[i];
+        if (d->head)
+            head = d;
+        SDL_SetRenderDrawColor(r, 68, 87, 115, 255);
+        map_node(r, map_point(s, d->p.x, d->p.y), nw, 2);
+    }
+    if (head) {
+        SDL_SetRenderDrawColor(r, 214, 64, 56, 255);
+        map_node(r, map_point(s, head->p.x, head->p.y), 7, 5);
+    }
+    SDL_RenderPresent(r);
+    SDL_DestroyRenderer(r);
+    SDL_Texture *texture = SDL_CreateTextureFromSurface(ren, surface);
+    SDL_DestroySurface(surface);
+    return texture;
+}
+
+typedef struct {
+    SDL_FRect box, area;
+    MapScale scale;
+} Overview;
+
+static Overview overview_layout(const Render *sc, const View *v)
+{
+    if (!sc->dot_count || v->width < 180 || v->height < 140)
+        return (Overview){0};
+    int w = SDL_min(174, v->width / 4), h = SDL_min(196, v->height / 3);
+    SDL_FRect box = { v->width - w - 12, TOOLBAR_H + 12, w, h };
+    const double top = RENDER_TAG_DY - 0.5;
+    MapScale s = { -0.5, top, w / (sc->extent_x + 1.0),
+                   h / (sc->extent_y + 0.5 - top) };
+    double x = v->off_x - view_margin_x(v) / (LANE_W * v->zoom);
+    double y = v->off_y - view_margin_y(v) / (ROW_H * v->zoom);
+    SDL_FPoint a = map_point(s, x, y);
+    SDL_FPoint b = map_point(s, x + v->width / (LANE_W * v->zoom),
+                             y + v->height / (ROW_H * v->zoom));
+    float left = SDL_clamp(a.x, 0, w - 3), up = SDL_clamp(a.y, 0, h - 3);
+    SDL_FRect area = { box.x + left, box.y + up,
+                       SDL_clamp(b.x - left, 3, w - left),
+                       SDL_clamp(b.y - up, 3, h - up) };
+    return (Overview){box, area, s};
+}
+
+static bool overview_hit(const Model *m, const View *v, float x, float y)
+{
+    SDL_FRect box = overview_layout(&m->sc, v).box;
+    SDL_FRect frame = {box.x - 5, box.y - 5, box.w + 10, box.h + 10};
+    return m->overview && box.w > 0 && point_in_rect(frame, x, y);
+}
+
+/* Memorizza la presa in unita' di scena, anche quando il rettangolo blu
+ * e' parzialmente tagliato ai bordi o ridotto a pochi pixel. */
+static void overview_pan(const Render *sc, View *v, float mx, float my,
+                         bool start, RenderPt *grab)
+{
+    Overview map = overview_layout(sc, v);
+    if (!map.box.w)
+        return;
+    double x = map.scale.left + (mx - map.box.x) / map.scale.sx;
+    double y = map.scale.top + (my - map.box.y) / map.scale.sy;
+    if (start) {
+        if (point_in_rect(map.area, mx, my)) {
+            grab->x = x - v->off_x;
+            grab->y = y - v->off_y;
+        } else {
+            grab->x = view_span_x(v) / 2;
+            grab->y = (v->height / 2.0 - view_margin_y(v)) / (ROW_H * v->zoom);
+        }
+    }
+    v->off_x = x - grab->x;
+    v->off_y = y - grab->y;
+    view_clamp(v, sc->extent_x, sc->extent_y);
+}
+
+static void draw_overview(SDL_Renderer *ren, Model *m, const View *v)
+{
+    const Render *sc = &m->sc;
+    Overview map = overview_layout(sc, v);
+    SDL_FRect box = map.box, area = map.area;
+    int w = (int)box.w, h = (int)box.h;
+    if (!w)
+        return;
+    if (m->overview && (m->overview->w != w || m->overview->h != h)) {
+        SDL_DestroyTexture(m->overview);
+        m->overview = NULL;
+    }
+    if (!m->overview)
+        m->overview = make_overview(ren, sc, map.scale, w, h);
+    if (!m->overview)
+        return;
+    SDL_SetRenderDrawColor(ren, 111, 130, 157, 255);
+    fill_round_rect(ren, box.x - 5, box.y - 5, w + 10, h + 10, 5);
+    SDL_SetRenderDrawColor(ren, 252, 253, 255, 255);
+    fill_round_rect(ren, box.x - 4, box.y - 4, w + 8, h + 8, 4);
+    SDL_RenderTexture(ren, m->overview, NULL, &box);
+    SDL_SetRenderDrawColor(ren, 38, 123, 235, 42);
+    SDL_RenderFillRect(ren, &area);
+    SDL_SetRenderDrawColor(ren, 25, 99, 202, 255);
+    SDL_RenderRect(ren, &area);
 }
 
 static void draw_frame(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
@@ -2673,6 +2888,7 @@ static void draw_frame(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
             alpha = 165;
         draw_branch_block(ren, font, app, v, b, label_pt, alpha);
     }
+    draw_overview(ren, m, v);
     if (font)
         TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
     SDL_SetRenderClipRect(ren, NULL);
@@ -2774,6 +2990,9 @@ static void handle_toolbar_click(Model *m, App *app, SDL_Window *win,
                          app->filter == FILTER_LOCAL ? FILTER_NONE
                                                      : FILTER_LOCAL,
                          NO_IDX);
+        break;
+    case TB_CURRENT:
+        center_head(m, app);
         break;
     case TB_RESET:
         app_reset(m, app);
@@ -2901,12 +3120,16 @@ static void handle_key(const SDL_KeyboardEvent *k, Model *m, App *app,
     }
     if (k->key == SDLK_C) {
         if (app->sel_active && app->sel_commit < m->data.commit_count) {
-            const char *hash = m->data.commits[app->sel_commit].hash;
-            if (SDL_SetClipboardText(hash))
-                snprintf(app->copy_status, sizeof app->copy_status,
-                         "Hash copiato negli appunti: %.8s", hash);
-            else
+            bool branch = app->sel_is_branch && app->sel_branch < m->hist.branch_count;
+            const char *text = branch ? m->hist.branches[app->sel_branch].name
+                                      : m->data.commits[app->sel_commit].hash;
+            if (!SDL_SetClipboardText(text))
                 snprintf(app->copy_status, sizeof app->copy_status, "Copia non riuscita");
+            else if (branch)
+                snprintf(app->copy_status, sizeof app->copy_status, "Nome branch copiato negli appunti");
+            else
+                snprintf(app->copy_status, sizeof app->copy_status,
+                         "Hash copiato negli appunti: %.8s", text);
             app->copy_until = SDL_GetTicks() + 2000;
         }
         return;
@@ -2953,6 +3176,7 @@ static void handle_key(const SDL_KeyboardEvent *k, Model *m, App *app,
     else if (k->key == SDLK_MINUS || k->key == SDLK_KP_MINUS)
         app_zoom(m, app, 1.0f / 1.1f);
     else if (k->key == SDLK_0) {
+        v->center_edges = false;
         v->zoom = 1.0;
         v->off_x = 0;
         v->off_y = 0;
@@ -2988,6 +3212,10 @@ int main(int argc, char **argv)
     opt.height = 760;
 
     for (int i = 1; i < argc; i++) {
+#ifdef GG_PORTABLE
+        if (strcmp(argv[i], "--licenses") == 0)
+            return print_licenses();
+#endif
         if (strcmp(argv[i], "--font") == 0 && i + 1 < argc)
             opt.font = argv[++i];
         else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc)
@@ -3101,8 +3329,11 @@ int main(int argc, char **argv)
         }
     } else if (headless)
         repo_owned = xstrdup(".");
-    else
-        repo_owned = run_start_screen(win, ren, font, NULL);
+    else {
+        repo_owned = gui_find_git_root(SDL_GetBasePath());
+        if (!repo_owned)
+            repo_owned = run_start_screen(win, ren, font, NULL);
+    }
 
     if (!repo_owned)
         goto cleanup; /* finestra chiusa dalla schermata iniziale */
@@ -3193,6 +3424,8 @@ int main(int argc, char **argv)
         }
     } else {
         bool dragging = false;
+        bool map_drag = false;
+        RenderPt map_grab = {0};
         bool moved = false;
         float down_x = 0, down_y = 0, last_x = 0, last_y = 0;
 
@@ -3211,6 +3444,10 @@ int main(int argc, char **argv)
                 break;
             do {
                 switch (ev.type) {
+                case SDL_EVENT_WINDOW_FOCUS_LOST:
+                    dragging = false;
+                    moved = true;
+                    continue;
                 case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
                 case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
                 case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
@@ -3291,13 +3528,27 @@ int main(int argc, char **argv)
                     moved = false;
                     down_x = last_x = ev.button.x;
                     down_y = last_y = ev.button.y;
+                    map_drag = overview_hit(&m, &app.view, down_x, down_y);
+                    if (map_drag) {
+                        app_set_search_focus(&app, win, false);
+                        moved = true;
+                        overview_pan(&m.sc, &app.view, down_x, down_y, true, &map_grab);
+                    }
                 } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP &&
                            ev.button.button == SDL_BUTTON_LEFT) {
-                    if (!moved)
+                    if (dragging && map_drag)
+                        overview_pan(&m.sc, &app.view, ev.button.x, ev.button.y,
+                                     false, &map_grab);
+                    else if (!moved && !overview_hit(&m, &app.view, ev.button.x, ev.button.y))
                         handle_click(&m, &app, win, ev.button.x,
                                      ev.button.y);
                     dragging = false;
                 } else if (ev.type == SDL_EVENT_MOUSE_MOTION && dragging) {
+                    if (map_drag) {
+                        overview_pan(&m.sc, &app.view, ev.motion.x, ev.motion.y,
+                                     false, &map_grab);
+                        continue;
+                    }
                     if (fabsf(ev.motion.x - down_x) > 3.0f ||
                         fabsf(ev.motion.y - down_y) > 3.0f)
                         moved = true;

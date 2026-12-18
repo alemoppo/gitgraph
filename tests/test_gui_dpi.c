@@ -44,6 +44,18 @@ int main(int argc, char **argv)
         CHECK(SDL_ReadSurfacePixel(bmp, (int)(16 * s), y, &r, &g, &b, &a));
         CHECK(r == 15 && g == 17 && b == 23);
     }
+    /* La miniatura in alto a destra contiene anche i nodi fuori vista e
+     * il bordo blu del rettangolo della vista, a entrambi i DPI. */
+    int green = 0, blue = 0;
+    for (int y = (int)(50 * s); y < (int)(260 * s); ++y) {
+        for (int x = bmp->w - (int)(196 * s); x < bmp->w; ++x) {
+            Uint8 r, g, b, a;
+            CHECK(SDL_ReadSurfacePixel(bmp, x, y, &r, &g, &b, &a));
+            green += g > r + 60 && g > b + 30;
+            blue += b > r + 120 && b > g + 70;
+        }
+    }
+    CHECK(green > 0 && blue > 20);
     SDL_DestroySurface(bmp);
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);

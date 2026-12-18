@@ -344,6 +344,9 @@ int main(int argc, char **argv)
     /* Sottocartella e file interno devono risalire alla radice del repo. */
     snprintf(sub, sizeof sub, "%.200s\\src", root);
     CHECK(make_dir(sub), "creazione sottocartella");
+    got = gui_find_git_root(sub);
+    CHECK(got && strcmp(got, root) == 0, "avvio da sottocartella del repo");
+    free(got);
     got = gui_repo_root(sub);
     CHECK(got && strcmp(got, root) == 0, "sottocartella -> %s",
           got ? got : "(null)");
@@ -371,9 +374,12 @@ int main(int argc, char **argv)
 
     /* .git come file (worktree/submodule). */
     char wt[MAX_PATH], wtgit[MAX_PATH];
-    snprintf(wt, sizeof wt, "%.200s\\worktree", base);
+    snprintf(wt, sizeof wt, "%.200s\\worktree", base_norm);
     snprintf(wtgit, sizeof wtgit, "%.200s\\.git", wt);
     CHECK(make_dir(wt) && make_file(wtgit, "gitdir: x\n"), "creazione worktree");
+    got = gui_find_git_root(wt);
+    check_root(got, wt, "avvio dal worktree");
+    free(got);
     got = gui_repo_root(wtgit);
     check_root(got, wt, ".git file");
     free(got);
@@ -426,6 +432,9 @@ int main(int argc, char **argv)
         } else {
             remove_tree(outside);
             CHECK(make_dir(outside), "creazione cartella fuori dal repo");
+            got = gui_find_git_root(outside);
+            CHECK(!got, "avvio fuori dal repo: atteso selettore");
+            free(got);
             got = gui_repo_root(outside);
             check_root(got, outside, "senza alcun repo");
             free(got);

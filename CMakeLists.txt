@@ -215,9 +215,17 @@ gg_add_scale_deep_test(scale_deep "${GG_SCALE_DEEP_REPO}" 20000 20 15 300)
 # SDL3 e SDL3_ttf non si trovano, o se GG_BUILD_GUI=OFF, il target non viene
 # creato e i test restano quelli headless.
 option(GG_BUILD_GUI "Compila la GUI SDL3 (gitgraph)" ON)
+option(GG_PORTABLE "GUI Windows x64 statica, senza DLL da distribuire" OFF)
 
 set(GG_GUI_OK OFF)
-if(GG_BUILD_GUI)
+if(GG_PORTABLE)
+    if(NOT GG_BUILD_GUI OR NOT MINGW OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+        message(FATAL_ERROR "GG_PORTABLE richiede GG_BUILD_GUI e MinGW-w64 a 64 bit")
+    endif()
+    enable_language(CXX)
+    include(cmake/portable.cmake)
+    set(GG_GUI_OK ON)
+elseif(GG_BUILD_GUI)
     find_package(SDL3 CONFIG QUIET)
     find_package(SDL3_ttf CONFIG QUIET)
     if(SDL3_FOUND AND SDL3_ttf_FOUND)
@@ -277,7 +285,19 @@ if(GG_GUI_OK)
     # all'eseguibile, cosi' il programma e i test funzionano anche se la
     # directory dei binari di SDL non e' nel PATH. $<TARGET_RUNTIME_DLLS>
     # richiede CMake 3.21.
-    if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.21)
+    if(GG_PORTABLE)
+        include(cmake/notices.cmake)
+        foreach(target gitgraph test_gui_open test_gui_dpi)
+            target_link_options(${target} PRIVATE -static "$<$<CONFIG:Release>:-s>")
+        endforeach()
+        install(TARGETS gitgraph RUNTIME DESTINATION . COMPONENT Portable)
+        add_test(NAME portable_licenses COMMAND gitgraph --licenses)
+        set_tests_properties(portable_licenses PROPERTIES
+            PASS_REGULAR_EXPRESSION "The FreeType Project LICENSE")
+        add_test(NAME portable_imports COMMAND "${CMAKE_COMMAND}"
+            "-DEXE=$<TARGET_FILE:gitgraph>" "-DOBJDUMP=${CMAKE_OBJDUMP}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_imports.cmake")
+    elseif(CMAKE_VERSION VERSION_GREATER_EQUAL 3.21)
         add_custom_command(TARGET gitgraph POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     $<TARGET_RUNTIME_DLLS:gitgraph>
