@@ -241,6 +241,8 @@ size_t render_commit_box_at(const Render *r, double x, double y,
  * History.branches). */
 bool render_block_has_branch(const RenderBranchBlock *b, size_t branch);
 
+void render_format_date(int64_t unix_time, char out[32]);
+
 /* Filtro di visibilita' per render_build. */
 typedef struct {
     const bool *visible; /* un elemento per commit (indice = riga); NULL = tutti */

@@ -554,7 +554,7 @@ static void first_line(const char *s, char *dst, size_t dst_size)
         snprintf(dst, dst_size, "errore sconosciuto");
 }
 
-bool gitdata_update(const char *repo, char *err, size_t err_size)
+bool gitdata_update(const char *repo, bool with_pull, char *err, size_t err_size)
 {
     const char *fetch[] = { "-C", repo, "fetch", "--quiet", NULL };
     const char *pull[] = { "-C", repo, "pull", "--quiet", "--no-rebase",
@@ -563,7 +563,7 @@ bool gitdata_update(const char *repo, char *err, size_t err_size)
     sb_init(&so);
     sb_init(&se);
     bool ok = true;
-    for (int step = 0; step < 2; ++step) {
+    for (int step = 0; step < (with_pull ? 2 : 1); ++step) {
         int code;
         char detail[1024] = "";
         sb_clear(&so);

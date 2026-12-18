@@ -913,7 +913,7 @@ static const char *parent_state_name(ParentState st)
     }
 }
 
-static void format_date(int64_t unix_time, char out[32])
+void render_format_date(int64_t unix_time, char out[32])
 {
     out[0] = '-';
     out[1] = '\0';
@@ -1007,7 +1007,7 @@ char *render_details_text(const GitData *data, const History *hist,
     sb_appendf(&sb, "autore: %s\n", (c->author && c->author[0]) ? c->author
                                                                  : "-");
     char date[32];
-    format_date(c->date, date);
+    render_format_date(c->date, date);
     sb_appendf(&sb, "data:   %s\n", date);
 
     sb_append(&sb, "messaggio:\n");

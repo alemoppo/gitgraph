@@ -3,7 +3,7 @@
 Visualizzatore della storia di un repository Git,
 ispirato al Revision Graph di TortoiseSVN. C11 + SDL3/SDL3_ttf, Windows.
 
-L'apertura e la consultazione sono in sola lettura. **Update (F5)** richiede
+L'apertura e la consultazione sono in sola lettura. **Update** richiede
 esplicitamente a Git di contattare il remoto e aggiornare il branch corrente
 e i file di lavoro. I comandi usano processi `git` esterni, senza shell.
 
@@ -468,11 +468,24 @@ Passando il mouse sui pulsanti della toolbar appare una breve descrizione.
 quella completa, **Default** cancella ricerca, selezione e filtri. `1:1`
 riporta lo zoom al 100%.
 
-**Update** o **F5** esegue `git fetch` e, se riesce, `git pull --no-rebase
+**Refresh** (`F5`) esegue `git fetch` in background e rilegge il grafo.
+Aggiorna i riferimenti remoti senza eseguire il pull o modificare i file
+di lavoro. Il titolo mostra il
+percorso corrente. Ctrl+rotella mantiene il punto sotto il mouse nei limiti
+del grafo. Passando sui nodi si leggono i nomi di branch e tag o l'autore,
+la data UTC e un'anteprima del messaggio. `C` conferma la copia nella barra
+di stato per due secondi.
+
+`Ctrl+F` attiva la ricerca e seleziona il testo. `Ctrl+A` seleziona tutto,
+`Ctrl+V` incolla la prima riga. Frecce sinistra/destra, Home e Fine spostano
+il cursore; Backspace e Canc eliminano il carattere precedente o successivo
+oppure la selezione. Invio cerca, Esc torna al grafo.
+
+**Update** esegue `git fetch` e, se riesce, `git pull --no-rebase
 --ff-only --no-autostash` in background, poi rilegge il grafo anche in caso
 di errore. Usa il remoto e il branch di tracking configurati in Git. Se le
 storie divergono, Git rifiuta il pull senza creare un merge. La barra di
-stato mostra l'esito. Durante l'operazione le ulteriori richieste di Update
+stato mostra l'esito. Durante l'operazione le richieste di Refresh e Update
 sono ignorate; il cambio repository e la chiusura attendono la fine di Git.
 
 Il repository non deve contenere ne' l'eseguibile ne' le DLL.

@@ -92,8 +92,8 @@ typedef struct {
  * un messaggio leggibile. Su successo va liberato con gitdata_free(). */
 bool gitdata_load(GitData *out, const char *path, char *err, size_t err_size);
 
-/* Solo su richiesta dell'utente: fetch e pull fast-forward del branch corrente. */
-bool gitdata_update(const char *repo, char *err, size_t err_size);
+/* Fetch esplicito, seguito solo su richiesta da pull fast-forward. */
+bool gitdata_update(const char *repo, bool with_pull, char *err, size_t err_size);
 void gitdata_free(GitData *data);
 
 /* Indice del commit con quell'hash, o SIZE_MAX se assente. O(1): usa la mappa

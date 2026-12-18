@@ -13,7 +13,7 @@
  *
  * Il disegno vero e proprio e' qui; la geometria della scena (corsie, righe,
  * archi, blocchi dei branch, ancore dei tag) e la ricerca sotto il puntatore
- * sono in render.c, senza SDL. Solo Update/F5 richiede fetch e pull.
+ * sono in render.c, senza SDL. Solo Update richiede fetch e pull.
  *
  * Comandi: click sinistro su un commit, su un blocco branch o su un'etichetta
  * tag per selezionare, click nel vuoto per deselezionare, C per copiare
@@ -154,8 +154,13 @@ typedef struct {
     char *repo_owned;     /* copia di repo, sostituibile con un drag&drop */
     char notice[256];     /* ultimo messaggio (percorso non valido, ecc.) */
     SDL_Thread *update;
+    bool with_pull; /* immutabile fino alla fine del thread */
     char update_error[256]; /* letto dalla GUI solo dopo SDL_WaitThread */
     char search[128];     /* testo del campo di ricerca della toolbar */
+    size_t cursor;        /* offset UTF-8 */
+    bool select_all;
+    char copy_status[80];
+    Uint64 copy_until;
     bool search_focus;    /* true: il campo di ricerca riceve il testo */
     size_t *search_hits;  /* commit dei risultati della ricerca messaggi */
     size_t search_hit_count;
@@ -232,11 +237,11 @@ static void print_help(void)
            "comandi: click sinistro = seleziona, C = copia l'hash, Tab =\n"
            "         pannello, Esc = deseleziona (poi esce), R = senza remoti,\n"
            "         B = antenati del branch selezionato (di nuovo: tutti),\n"
-           "         A = azzera selezione e filtri, F5 = fetch, pull --ff-only e ricarica,\n"
+           "         A = azzera selezione e filtri, F5 = fetch e ricarica,\n"
            "         F3/Shift+F3 o Invio = risultato di ricerca successivo/\n"
            "         precedente,\n"
            "         frecce/rotella = scorrimento, Ctrl+rotella = zoom\n"
-           "toolbar: campo ricerca (Invio per cercare), -, +, 1:1, Update,\n"
+           "toolbar: ricerca (Ctrl+F, Invio), -, +, 1:1, Refresh, Update (fetch e pull --ff-only),\n"
            "         Details, Local, Default; risultati cliccabili nel pannello\n");
 }
 
@@ -940,6 +945,15 @@ static char *run_start_screen(SDL_Window *win, SDL_Renderer *ren,
     return chosen;
 }
 
+static void repo_title(SDL_Window *win, const char *repo)
+{
+    char *title = NULL;
+    if (SDL_asprintf(&title, "GitGraph - %s", repo) >= 0) {
+        SDL_SetWindowTitle(win, title);
+        SDL_free(title);
+    }
+}
+
 /* Sostituisce il modello aperto (drop di un'altra cartella). In caso di
  * errore lascia il grafo corrente e mostra il messaggio nella barra di stato. */
 static bool app_open_repo(Model *m, App *app, SDL_Window *win, TTF_Font *font,
@@ -958,6 +972,8 @@ static bool app_open_repo(Model *m, App *app, SDL_Window *win, TTF_Font *font,
     free(app->repo_owned);
     app->repo_owned = owned;
     app->repo = app->repo_owned;
+    repo_title(win, app->repo);
+    app->copy_until = 0;
     app_clear_selection(app);
     app_clear_search_hits(app);
     app->filter = FILTER_NONE;
@@ -1243,16 +1259,19 @@ static bool app_reload(Model *m, App *app)
 static int SDLCALL update_worker(void *data)
 {
     App *app = data;
-    return gitdata_update(app->repo, app->update_error, sizeof app->update_error) ? 0 : 1;
+    return gitdata_update(app->repo, app->with_pull, app->update_error,
+                          sizeof app->update_error) ? 0 : 1;
 }
 
-static void start_update(App *app)
+static void start_update(App *app, bool with_pull)
 {
     if (app->update)
         return;
+    app->with_pull = with_pull;
     app->update = SDL_CreateThread(update_worker, "git-update", app);
     if (!app->update)
-        snprintf(app->notice, sizeof app->notice, "Update: %.240s", SDL_GetError());
+        snprintf(app->notice, sizeof app->notice, "%s: %.240s",
+                 with_pull ? "Update" : "Refresh", SDL_GetError());
 }
 
 static void finish_update(Model *m, App *app)
@@ -1263,7 +1282,8 @@ static void finish_update(Model *m, App *app)
     /* Anche dopo un pull rifiutato, il fetch puo' aver aggiornato i remoti. */
     if (app_reload(m, app))
         snprintf(app->notice, sizeof app->notice, "%s",
-                 result ? app->update_error : "Fetch e pull completati");
+                 result ? app->update_error :
+                 (app->with_pull ? "Fetch e pull completati" : "Fetch completato"));
     if (result)
         fprintf(stderr, "%s\n", app->update_error);
 }
@@ -1368,7 +1388,8 @@ static bool app_step_search(Model *m, App *app, int dir)
 static bool app_apply_search(Model *m, App *app, const char *query, char *err,
                              size_t err_size)
 {
-    snprintf(app->search, sizeof app->search, "%s", query ? query : "");
+    if (query != app->search)
+        snprintf(app->search, sizeof app->search, "%s", query ? query : "");
     app_clear_search_hits(app);
     GuiSearchResult r = gui_search_resolve(&m->data, &m->hist, app->search);
     const char *shown = app->search;
@@ -2116,7 +2137,11 @@ static void draw_status(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
         snprintf(filt, sizeof filt, "antenati: %s",
                  m->hist.branches[app->filter_branch].name);
     char line[768];
-    const char *notice = app->update ? "Fetch e pull in corso..." : app->notice;
+    const char *notice = app->notice;
+    if (app->update)
+        notice = app->with_pull ? "Fetch e pull in corso..." : "Fetch in corso...";
+    if (SDL_GetTicks() < app->copy_until)
+        notice = app->copy_status;
     snprintf(line, sizeof line,
              "%s%scommit visibili: %zu   corsie: %zu   filtro: %s   selezione: %s",
              notice, notice[0] ? "   |   " : "",
@@ -2137,6 +2162,7 @@ typedef enum {
     TB_ZOOM_IN,
     TB_ZOOM_RESET,
     TB_RELOAD,
+    TB_UPDATE,
     TB_PANEL,
     TB_LOCAL,
     TB_RESET
@@ -2160,6 +2186,7 @@ static float toolbar_btn_w(ToolbarAction a)
     case TB_LOCAL:
         return 58.0f;
     case TB_RELOAD:
+    case TB_UPDATE:
     case TB_RESET:
     case TB_PANEL:
         return 70.0f;
@@ -2174,7 +2201,8 @@ static const char *toolbar_btn_label(ToolbarAction a)
     case TB_ZOOM_OUT: return "-";
     case TB_ZOOM_IN: return "+";
     case TB_ZOOM_RESET: return "1:1";
-    case TB_RELOAD: return "Update";
+    case TB_RELOAD: return "Refresh";
+    case TB_UPDATE: return "Update";
     case TB_PANEL: return "Details";
     case TB_LOCAL: return "Local";
     case TB_RESET: return "Default";
@@ -2191,7 +2219,7 @@ static ToolbarLayout toolbar_layout(int win_w)
     memset(&tl, 0, sizeof tl);
     for (int a = TB_ZOOM_OUT; a <= TB_RESET; a++)
         tl.vis[a] = true;
-    static const int hide_order[] = { TB_ZOOM_RESET, TB_LOCAL, TB_RELOAD,
+    static const int hide_order[] = { TB_ZOOM_RESET, TB_LOCAL, TB_RELOAD, TB_UPDATE,
                                       TB_RESET,     TB_ZOOM_OUT, TB_ZOOM_IN };
     const float gap = 4.0f;
     float bw = 0.0f;
@@ -2253,7 +2281,74 @@ static ToolbarAction toolbar_hit(const ToolbarLayout *tl, const App *app,
     return TB_NONE;
 }
 
-static void draw_toolbar_tip(SDL_Renderer *ren, TTF_Font *font, App *app,
+static void draw_node_tip(SDL_Renderer *ren, TTF_Font *font, const App *app,
+                          const Model *m, float mx, float my)
+{
+    const View *v = &app->view;
+    if (mx < 0 || mx >= v->width || my >= TOOLBAR_H + v->height)
+        return;
+    double x = (mx - view_margin_x(v)) / (LANE_W * v->zoom) + v->off_x;
+    double y = (my - TOOLBAR_H - view_margin_y(v)) / (ROW_H * v->zoom) + v->off_y;
+    size_t bi = render_block_at(&m->sc, x, y);
+    size_t ai = v->zoom >= LABEL_MIN_ZOOM ? render_label_at(&m->sc, x, y) : NO_IDX;
+    const char *text;
+    char header[512] = "";
+    if (bi != NO_IDX)
+        text = m->sc.blocks[bi].text;
+    else if (ai != NO_IDX)
+        text = m->sc.anchors[ai].text;
+    else {
+        size_t ci = render_commit_box_at(&m->sc, x, y, RENDER_CARD_W / 2,
+                                         RENDER_CARD_H / 2);
+        if (ci >= m->data.commit_count)
+            return;
+        const GitCommit *c = &m->data.commits[ci];
+        char date[32];
+        render_format_date(c->date, date);
+        snprintf(header, sizeof header, "%s  |  %s", date, c->author);
+        text = c->message;
+    }
+    ui_font_size(font, 12);
+    float limit = fminf(520, app->win_w - 28);
+    if (limit < 20)
+        return;
+    const char *lines[24];
+    size_t lengths[24];
+    int n = 0;
+    if (*header) {
+        lines[n] = header;
+        lengths[n++] = strlen(header);
+    }
+    int rows = (int)((v->height - 20) / 18);
+    while (*text && n < 24 && n < rows) {
+        text += strspn(text, " \r\n");
+        size_t len = strcspn(text, "\r\n");
+        size_t take = fit_text_prefix(font, text, len, limit);
+        if (!take)
+            break;
+        lines[n] = text;
+        lengths[n++] = take;
+        text += take;
+    }
+    if (!n || rows < 1)
+        return;
+    float width = 0;
+    for (int i = 0; i < n; i++)
+        width = fmaxf(width, measure_text(font, lines[i], lengths[i]));
+    width = fminf(limit, ceilf(width));
+    float h = 12 + 18 * n;
+    float left = fmaxf(4, fminf(mx + 12, app->win_w - width - 24));
+    float top = my + 18;
+    if (top + h > TOOLBAR_H + v->height)
+        top = fmaxf(TOOLBAR_H, my - h - 12);
+    SDL_SetRenderDrawColor(ren, 24, 27, 36, 255);
+    fill_round_rect(ren, left, top, width + 20, h, 5);
+    for (int i = 0; i < n; i++)
+        draw_text_fit(ren, font, left + 10, top + 6 + 18 * i, lines[i],
+                      lengths[i], width, (SDL_Color){ 244, 247, 252, 255 });
+}
+
+static void draw_toolbar_tip(SDL_Renderer *ren, TTF_Font *font, App *app, const Model *m,
                              const ToolbarLayout *tl)
 {
     if (headless_scale || SDL_GetMouseFocus() != SDL_GetRenderWindow(ren))
@@ -2264,6 +2359,10 @@ static void draw_toolbar_tip(SDL_Renderer *ren, TTF_Font *font, App *app,
     float mx, my;
     if (!SDL_RenderCoordinatesFromWindow(ren, x, y, &mx, &my))
         return;
+    if (my >= TOOLBAR_H) {
+        draw_node_tip(ren, font, app, m, mx, my);
+        return;
+    }
     ToolbarAction action = toolbar_hit(tl, app, mx, my);
     const char *tip;
     switch (action) {
@@ -2271,7 +2370,8 @@ static void draw_toolbar_tip(SDL_Renderer *ren, TTF_Font *font, App *app,
     case TB_ZOOM_OUT: tip = "Riduci lo zoom (-)"; break;
     case TB_ZOOM_IN: tip = "Aumenta lo zoom (+)"; break;
     case TB_ZOOM_RESET: tip = "Riporta lo zoom al 100%"; break;
-    case TB_RELOAD: tip = "Resincronizza il repository (F5)"; break;
+    case TB_RELOAD: tip = "Esegui git fetch e aggiorna il grafo (F5)"; break;
+    case TB_UPDATE: tip = "Esegui git fetch e git pull --ff-only"; break;
     case TB_PANEL: tip = app->panel_on ? "Nascondi i dettagli (Tab)"
                                        : "Mostra i dettagli (Tab)"; break;
     case TB_LOCAL: tip = app->filter == FILTER_LOCAL ? "Mostra anche i rami remoti (R)"
@@ -2294,7 +2394,7 @@ static void draw_toolbar_tip(SDL_Renderer *ren, TTF_Font *font, App *app,
                   (SDL_Color){ 244, 247, 252, 255 });
 }
 
-static void draw_toolbar(SDL_Renderer *ren, TTF_Font *font, App *app)
+static void draw_toolbar(SDL_Renderer *ren, TTF_Font *font, App *app, const Model *m)
 {
     ToolbarLayout tl = toolbar_layout(app->win_w);
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
@@ -2329,13 +2429,19 @@ static void draw_toolbar(SDL_Renderer *ren, TTF_Font *font, App *app)
         if (app->search[0]) {
             SDL_Color fg = { 226, 232, 244, 255 };
             float tw = measure_text(font, app->search, strlen(app->search));
-            float tx = inner_x;
-            if (tw > avail)
-                tx = inner_x - (tw - avail);
+            float caret = app->search_focus
+                ? (app->cursor ? measure_text(font, app->search, app->cursor) : 0)
+                : tw;
+            float tx = inner_x - fmaxf(0, caret - avail);
+            if (app->search_focus && app->select_all) {
+                SDL_SetRenderDrawColor(ren, 38, 91, 150, 255);
+                SDL_FRect selection = { tx, tl.search.y + 4, tw, 20 };
+                SDL_RenderFillRect(ren, &selection);
+            }
             draw_text(ren, font, tx, tl.search.y + 6.0f, app->search,
                       strlen(app->search), fg);
             if (app->search_focus) {
-                float cx = tx + tw + 2.0f;
+                float cx = tx + caret + 2.0f;
                 if (cx > tl.search.x + tl.search.w - 26.0f)
                     cx = tl.search.x + tl.search.w - 26.0f;
                 SDL_SetRenderDrawColor(ren, 142, 214, 242, 255);
@@ -2365,7 +2471,7 @@ static void draw_toolbar(SDL_Renderer *ren, TTF_Font *font, App *app)
         for (int a = TB_ZOOM_OUT; a <= TB_RESET; a++) {
             if (!tl.vis[a])
                 continue;
-            bool active = (a == TB_RELOAD && app->update) ||
+            bool active = (app->update && a == (app->with_pull ? TB_UPDATE : TB_RELOAD)) ||
                           (a == TB_PANEL && app->panel_on) ||
                           (a == TB_LOCAL &&
                            app->filter != FILTER_NONE);
@@ -2396,7 +2502,7 @@ static void draw_toolbar(SDL_Renderer *ren, TTF_Font *font, App *app)
                       tl.btn[a].y + 7.0f, lab, strlen(lab), lc);
         }
         TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
-        draw_toolbar_tip(ren, font, app, &tl);
+        draw_toolbar_tip(ren, font, app, m, &tl);
     }
 }
 
@@ -2574,7 +2680,7 @@ static void draw_frame(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
     if (app->panel_on)
         draw_panel(ren, font, m, app);
     draw_status(ren, font, m, app);
-    draw_toolbar(ren, font, app);
+    draw_toolbar(ren, font, app, m);
 }
 
 static void app_set_search_focus(App *app, SDL_Window *win, bool on)
@@ -2582,6 +2688,8 @@ static void app_set_search_focus(App *app, SDL_Window *win, bool on)
     if (app->search_focus == on)
         return;
     app->search_focus = on;
+    app->cursor = strlen(app->search);
+    app->select_all = false;
     if (win) {
         if (on)
             SDL_StartTextInput(win);
@@ -2590,27 +2698,38 @@ static void app_set_search_focus(App *app, SDL_Window *win, bool on)
     }
 }
 
-static void search_append(App *app, const char *text)
+static size_t search_prev(const App *app)
 {
-    if (!text)
-        return;
-    size_t used = strlen(app->search);
-    size_t add = strlen(text);
-    if (used + add >= sizeof app->search)
-        return;
-    memcpy(app->search + used, text, add + 1);
-    app_clear_search_hits(app);
+    size_t i = app->cursor;
+    if (i)
+        i--;
+    while (i && ((unsigned char)app->search[i] & 0xc0) == 0x80)
+        i--;
+    return i;
 }
 
-static void search_backspace(App *app)
+static size_t search_next(const App *app)
 {
-    size_t n = strlen(app->search);
-    if (n == 0)
+    size_t i = app->cursor, len = strlen(app->search);
+    return i < len ? i + utf8_char_len(app->search + i, len - i) : i;
+}
+
+static void search_edit(App *app, size_t start, size_t end, const char *text)
+{
+    size_t len = strlen(app->search), add = strcspn(text, "\r\n");
+    if (app->select_all) {
+        start = 0;
+        end = len;
+    }
+    if (add >= sizeof app->search - (len - (end - start))) {
+        snprintf(app->notice, sizeof app->notice, "Ricerca troppo lunga (max 127 byte)");
         return;
-    n--;
-    while (n > 0 && ((unsigned char)app->search[n] & 0xC0) == 0x80)
-        n--;
-    app->search[n] = '\0';
+    }
+    memmove(app->search + start + add, app->search + end, len - end + 1);
+    memcpy(app->search + start, text, add);
+    app->cursor = start + add;
+    app->select_all = false;
+    app->notice[0] = '\0';
     app_clear_search_hits(app);
 }
 
@@ -2622,9 +2741,7 @@ static void handle_toolbar_click(Model *m, App *app, SDL_Window *win,
         app_set_search_focus(app, win, true);
         return;
     case TB_CLEAR:
-        app->search[0] = '\0';
-        app->notice[0] = '\0';
-        app_clear_search_hits(app);
+        search_edit(app, 0, strlen(app->search), "");
         app_set_search_focus(app, win, true);
         return;
     default:
@@ -2643,7 +2760,10 @@ static void handle_toolbar_click(Model *m, App *app, SDL_Window *win,
         app_resize(m, app);
         break;
     case TB_RELOAD:
-        start_update(app);
+        start_update(app, false);
+        break;
+    case TB_UPDATE:
+        start_update(app, true);
         break;
     case TB_PANEL:
         app->panel_on = !app->panel_on;
@@ -2721,20 +2841,41 @@ static void handle_key(const SDL_KeyboardEvent *k, Model *m, App *app,
                        SDL_Window *win, bool *running)
 {
     View *v = &app->view;
+    bool ctrl = (k->mod & SDL_KMOD_CTRL) != 0;
+    if (ctrl && k->key == SDLK_F) {
+        app_set_search_focus(app, win, true);
+        app->cursor = strlen(app->search);
+        app->select_all = true;
+        return;
+    }
     if (app->search_focus) {
-        if (k->key == SDLK_ESCAPE) {
+        if (ctrl && k->key == SDLK_A) {
+            app->cursor = strlen(app->search);
+            app->select_all = true;
+        } else if (ctrl && k->key == SDLK_V) {
+            char *text = SDL_GetClipboardText();
+            if (text && *text)
+                search_edit(app, app->cursor, app->cursor, text);
+            SDL_free(text);
+        } else if (k->key == SDLK_LEFT || k->key == SDLK_RIGHT ||
+                   k->key == SDLK_HOME || k->key == SDLK_END) {
+            if (k->key == SDLK_HOME || (app->select_all && k->key == SDLK_LEFT))
+                app->cursor = 0;
+            else if (k->key == SDLK_END || app->select_all)
+                app->cursor = strlen(app->search);
+            else
+                app->cursor = k->key == SDLK_LEFT ? search_prev(app) : search_next(app);
+            app->select_all = false;
+        } else if (k->key == SDLK_ESCAPE) {
             app_set_search_focus(app, win, false);
         } else if (k->key == SDLK_RETURN || k->key == SDLK_KP_ENTER) {
             char err[256];
             if (app_apply_search(m, app, app->search, err, sizeof err))
                 app_set_search_focus(app, win, false);
         } else if (k->key == SDLK_BACKSPACE) {
-            search_backspace(app);
-            app->notice[0] = '\0';
+            search_edit(app, search_prev(app), app->cursor, "");
         } else if (k->key == SDLK_DELETE) {
-            app->search[0] = '\0';
-            app->notice[0] = '\0';
-            app_clear_search_hits(app);
+            search_edit(app, app->cursor, search_next(app), "");
         }
         return;
     }
@@ -2759,8 +2900,15 @@ static void handle_key(const SDL_KeyboardEvent *k, Model *m, App *app,
         return;
     }
     if (k->key == SDLK_C) {
-        if (app->sel_active && app->sel_commit < m->data.commit_count)
-            SDL_SetClipboardText(m->data.commits[app->sel_commit].hash);
+        if (app->sel_active && app->sel_commit < m->data.commit_count) {
+            const char *hash = m->data.commits[app->sel_commit].hash;
+            if (SDL_SetClipboardText(hash))
+                snprintf(app->copy_status, sizeof app->copy_status,
+                         "Hash copiato negli appunti: %.8s", hash);
+            else
+                snprintf(app->copy_status, sizeof app->copy_status, "Copia non riuscita");
+            app->copy_until = SDL_GetTicks() + 2000;
+        }
         return;
     }
     if (k->key == SDLK_R) {
@@ -2981,6 +3129,7 @@ int main(int argc, char **argv)
     app.repo_owned = repo_owned;
     repo_owned = NULL;
     app.repo = app.repo_owned;
+    repo_title(win, app.repo);
     app.sel_commit = NO_IDX;
     app.sel_branch = NO_IDX;
     app.filter_branch = NO_IDX;
@@ -3054,7 +3203,7 @@ int main(int argc, char **argv)
 
         while (running) {
             SDL_Event ev = {0};
-            if (app.update) {
+            if (app.update || app.copy_until) {
                 /* Niente polling a riposo; durante la rete la GUI resta attiva. */
                 if (!SDL_WaitEventTimeout(&ev, 100))
                     ev.type = 0;
@@ -3082,13 +3231,12 @@ int main(int argc, char **argv)
                     running = false;
                 else if (ev.type == SDL_EVENT_TEXT_INPUT) {
                     if (app.search_focus) {
-                        search_append(&app, ev.text.text);
-                        app.notice[0] = '\0';
+                        search_edit(&app, app.cursor, app.cursor, ev.text.text);
                     }
                 } else if (ev.type == SDL_EVENT_KEY_DOWN) {
                     if (ev.key.key == SDLK_F5) {
                         if (!ev.key.repeat)
-                            start_update(&app);
+                            start_update(&app, false);
                     } else {
                         handle_key(&ev.key, &m, &app, win, &running);
                     }
@@ -3117,8 +3265,21 @@ int main(int argc, char **argv)
                     }
                 } else if (ev.type == SDL_EVENT_MOUSE_WHEEL) {
                     if (SDL_GetModState() & SDL_KMOD_CTRL) {
+                        if (!ev.wheel.y)
+                            continue;
+                        View old = app.view;
+                        double x = ev.wheel.mouse_x, y = ev.wheel.mouse_y;
                         app.view.zoom *= (ev.wheel.y > 0) ? 1.1 : 1 / 1.1;
                         app_resize(&m, &app);
+                        View *v = &app.view;
+                        if (x >= 0 && x < old.width && y >= TOOLBAR_H &&
+                            y < TOOLBAR_H + old.height) {
+                            v->off_x = old.off_x + (x - view_margin_x(&old)) / (LANE_W * old.zoom)
+                                       - (x - view_margin_x(v)) / (LANE_W * v->zoom);
+                            v->off_y = old.off_y + (y - TOOLBAR_H - view_margin_y(&old)) / (ROW_H * old.zoom)
+                                       - (y - TOOLBAR_H - view_margin_y(v)) / (ROW_H * v->zoom);
+                            view_clamp(v, m.sc.extent_x, m.sc.extent_y);
+                        }
                     } else {
                         app.view.off_y -= ev.wheel.y;
                         app.view.off_x -= ev.wheel.x * 0.25;
@@ -3149,6 +3310,8 @@ int main(int argc, char **argv)
                     view_clamp(&app.view, m.sc.extent_x, m.sc.extent_y);
                 }
             } while (SDL_PollEvent(&ev));
+            if (app.copy_until && SDL_GetTicks() >= app.copy_until)
+                app.copy_until = 0;
             if (app.update && SDL_GetThreadState(app.update) == SDL_THREAD_COMPLETE) {
                 finish_update(&m, &app);
                 if (drop_ready && queued_root) {
