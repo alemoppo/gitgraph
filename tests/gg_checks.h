@@ -322,12 +322,13 @@ static void gg_check_layout(const Layout *l, const History *h, const char *etich
             continue;
         }
         size_t j = history_find_branch(h, want);
-        /* stesso ramo = stessa famiglia: stessa punta, oppure (etichetta
-         * remota) la stessa corsia del locale etichettato */
-        bool stesso_ramo =
-            (j != (size_t)-1 && j != i &&
-             ((b->tip_pos != (size_t)-1 && h->branches[j].tip_pos == b->tip_pos) ||
-              l->nodes[i].lane == l->nodes[j].lane));
+        /* Le corsie si riusano: confronta le punte dopo aver risolto
+         * le etichette remote sui rispettivi locali. */
+        size_t a = l->nodes[i].label_of < bc ? l->nodes[i].label_of : i;
+        size_t z = j < bc && l->nodes[j].label_of < bc ? l->nodes[j].label_of : j;
+        bool stesso_ramo = z < bc && (a == z ||
+            (h->branches[a].tip_pos != (size_t)-1 &&
+             h->branches[a].tip_pos == h->branches[z].tip_pos));
         if (j == (size_t)-1 || j == i || stesso_ramo)
             CHECK(out == 0, "%s: '%s' arco verso un padre che e' lo stesso ramo",
                   etichetta, b->name);

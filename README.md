@@ -372,11 +372,13 @@ e gli archi tra commit.
   non finiscono in corsie diverse.
 - **Corsie**: i tronchi (long-lived) prendono le prime corsie, nell'ordine di
   `[long-lived]`: il tronco e' la corsia 0. Subito dopo i tronchi viene il
-  **blocco anonimo** (vedi sotto); poi gli altri rami, accanto al proprio padre;
-  fra fratelli viene prima il ramo nato prima (il primo commit proprio piu'
-  vecchio), senza guardare i nomi. Le famiglie che la visita in profondita' non
-  raggiunge (un ciclo di paternita', possibile solo in un modello artificiale)
-  ricevono comunque una corsia, in coda.
+  **blocco anonimo** (vedi sotto); poi i rami con nome. Questi riutilizzano
+  la prima corsia libera in ordine di riga. L'intervallo occupato comprende
+  le punte, i commit propri e i tratti verticali fino ai gomiti di diramazione
+  e di merge, estremi inclusi. Due intervalli disgiunti possono condividere
+  la corsia senza unire i rami. Le colonne risultanti sono ordinate secondo
+  la prima famiglia incontrata nella visita genealogica (fratelli dal piu'
+  vecchio al piu' recente).
 - **Etichette remote**: un riferimento remoto la cui punta sta sulla catena dei
   primi genitori del branch **locale con lo stesso nome** (in anticipo o in
   ritardo) non ha una corsia propria: e' un'etichetta del locale e ne condivide
@@ -385,8 +387,7 @@ e gli archi tra commit.
   `main`; se invece e' in anticipo, i suoi commit sono suoi ma la corsia resta
   quella di `main`. E' l'unico caso in cui due nodi con la stessa riga possono
   stare in corsie diverse (l'etichetta e l'eventuale altro ramo sulla stessa
-  punta). Non c'e' ancora riuso delle corsie: la corsia liberata da
-  un'etichetta non viene riassegnata.
+  punta).
 - **Archi fra branch**: continui verso il padre certo, configurato o dedotto;
   tratteggiati verso il padre **suggerito** di un caso ambiguo, da mostrare
   tratteggiato finche' `[parents]` non dichiara il padre vero. Le etichette
@@ -723,8 +724,8 @@ Diciannove test senza finestra (15 se la GUI non e' compilata):
    risultare `ambigui` con l'altro come unico candidato e un solo padre
    suggerito per data;
 9. `make_scale_small` + `scale_small`: ~363 riferimenti / 10.000 commit entro
-   3 s; il test stampa il numero di corsie rispetto ai rami (senza remoti nel
-   generatore sono uguali) e verifica che non ci sia una corsia anonima;
+   3 s; il test verifica il riuso delle corsie (tre in totale nelle fixture
+   di scala) e l'assenza di corsie anonime;
 10. `make_scale_large` + `scale_large`: ~1130 riferimenti / 50.000 commit entro
    30 s (determinismo verificato anche sul repository grande); misura il
    **filtro locale** su 50.000 commit e verifica che resti sotto 100 ms;

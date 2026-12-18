@@ -1656,7 +1656,7 @@ static void test_filter_ancestors(const char *repo)
         CHECK(sc.lane_count == 3,
               "filtro antenati: attese 3 corsie, ottenute %zu", sc.lane_count);
         static const char *const subj[6] = { "C2", "C1", "B2", "B1", "B", "A" };
-        static const size_t want_lane[6] = { 2, 2, 1, 1, 0, 0 };
+        static const size_t want_lane[6] = { 1, 1, 2, 2, 0, 0 };
         static const size_t want_row[6] = { 0, 1, 3, 4, 5, 6 };
         bool table_ok = sc.dot_count == 6;
         for (size_t i = 0; i < sc.dot_count && table_ok; i++) {
@@ -1675,7 +1675,7 @@ static void test_filter_ancestors(const char *repo)
                       mask[sc.lines[i].from] && mask[sc.lines[i].to],
                   "filtro antenati: arco con estremo nascosto");
         /* fra i commit visibili c'e' il solo blocco di branch2 (in riga
-         * propria subito sotto C1, che sta alla riga compatta 1 in corsia 2)
+         * propria subito sotto C1, che sta alla riga compatta 1 in corsia 1)
          * e il solo tag base-b (sul commit B, riga di scena 5, corsia 0) */
         size_t c1 = find_message_commit(&data, "C1:");
         size_t b_ci = find_message_commit(&data, "B:");
@@ -1691,7 +1691,7 @@ static void test_filter_ancestors(const char *repo)
                       text_has_token(b->text, "branch2") &&
                       !b->has_remote && b->has_local,
                   "filtro antenati: blocco atteso per il solo branch2");
-            CHECK(b->row == 1 && b->p.x == 2.0 && b->p.y == 2.0,
+            CHECK(b->row == 1 && b->p.x == 1.0 && b->p.y == 2.0,
                   "filtro antenati: blocco branch2 fuori dalla riga/corsia "
                   "compatta attesa (riga commit %zu, x %.2f, y %.2f)",
                   b->row, b->p.x, b->p.y);

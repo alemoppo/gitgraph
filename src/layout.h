@@ -11,7 +11,9 @@
  *     (riferimento non raggiungibile) lascia la riga a SIZE_MAX;
  *   - una CORSIA (colonna): 0 = la piu' a sinistra. I tronchi (long-lived)
  *     occupano le prime corsie, nell'ordine di [long-lived] (il tronco e' la
- *     corsia 0); gli altri rami seguono, accanto al proprio padre.
+ *     corsia 0); dopo il blocco anonimo gli altri rami possono riusare una
+ *     corsia se i loro intervalli di righe, tratti verticali inclusi, sono
+ *     disgiunti. La corsia da sola non identifica una famiglia.
  *
  * ARCHI = relazioni padre fra branch:
  *   - LAYOUT_EDGE_PARENT (continuo): padre certo, configurato o dedotto;

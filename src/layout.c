@@ -102,27 +102,117 @@ static bool chain_reaches(const GitData *d, size_t from, size_t to)
     return false;
 }
 
-/* ---------- catene di commit senza proprietario --------------------------- */
-
-/* Catena anonima: intervallo di righe [top, end] (dal commit piu' recente al
- * genitore del piu' vecchio) e corsia assegnata nel blocco anonimo. */
+/* Intervalli chiusi: anche la riga del gomito e' occupata. */
 typedef struct {
     size_t top;
     size_t end;
     size_t lane;
-} AnonChain;
+} LaneSpan;
 
-static const AnonChain *g_anon; /* per qsort (qsort non ha un contesto) */
+static const LaneSpan *g_spans;
 
-/* In ordine di riga del commit piu' recente; `top` e' l'indice minimo della
- * catena, quindi la chiave e' unica e l'ordine e' totale. */
-static int cmp_anon_top(const void *pa, const void *pb)
+/* A parita' di inizio vale l'ordine strutturale originale. */
+static int cmp_span_top(const void *pa, const void *pb)
 {
     size_t a = *(const size_t *)pa;
     size_t b = *(const size_t *)pb;
-    if (g_anon[a].top != g_anon[b].top)
-        return g_anon[a].top < g_anon[b].top ? -1 : 1;
-    return 0;
+    if (g_spans[a].top != g_spans[b].top)
+        return g_spans[a].top < g_spans[b].top ? -1 : 1;
+    return (a > b) - (a < b);
+}
+
+static size_t pack_spans(LaneSpan *spans, size_t count)
+{
+    if (!count)
+        return 0;
+    size_t *order = xmalloc(count * sizeof(size_t));
+    size_t *ends = xmalloc(count * sizeof(size_t));
+    for (size_t i = 0; i < count; i++)
+        order[i] = i;
+    g_spans = spans;
+    qsort(order, count, sizeof(size_t), cmp_span_top);
+    g_spans = NULL;
+    size_t used = 0;
+    for (size_t i = 0; i < count; i++) {
+        LaneSpan *span = &spans[order[i]];
+        size_t lane = 0;
+        while (lane < used && ends[lane] >= span->top)
+            lane++;
+        if (lane == used)
+            used++;
+        ends[lane] = span->end;
+        span->lane = lane;
+    }
+    free(ends);
+    free(order);
+    return used;
+}
+
+static void include_row(LaneSpan *span, size_t row)
+{
+    if (row < span->top)
+        span->top = row;
+    if (row > span->end)
+        span->end = row;
+}
+
+/* La prima numerazione segue la genealogia. Compattiamo solo il suffisso
+ * dei rami con nome, prima di generare nodi e archi. Il tratto verticale
+ * del primo genitore sta nella corsia del figlio; per i merge e' l'opposto. */
+static size_t pack_families(const History *h, Fam *fams, size_t nf,
+                            const size_t *fam_of, size_t first, size_t next)
+{
+    if (!h->data || first == next)
+        return next;
+    size_t count = next - first;
+    LaneSpan *spans = xcalloc(count, sizeof *spans);
+    for (size_t i = 0; i < count; i++)
+        spans[i].top = NO_IDX;
+    size_t cc = h->data->commit_count;
+    for (size_t i = 0; i < h->branch_count; i++) {
+        size_t lane = fams[fam_of[i]].lane;
+        size_t row = branch_row(&h->branches[i]);
+        if (lane >= first && row < cc)
+            include_row(&spans[lane - first], row);
+    }
+    for (size_t ci = 0; ci < cc && h->commit_owner; ci++) {
+        size_t owner = h->commit_owner[ci];
+        if (owner < h->branch_count) {
+            size_t lane = fams[fam_of[owner]].lane;
+            if (lane >= first)
+                include_row(&spans[lane - first], ci);
+        }
+        const GitCommit *c = &h->data->commits[ci];
+        for (size_t k = 0; k < c->parent_count; k++) {
+            size_t p = c->parent_idx[k];
+            if (p >= cc)
+                continue;
+            size_t vertical = k ? h->commit_owner[p] : owner;
+            if (vertical >= h->branch_count)
+                continue;
+            size_t col = fams[fam_of[vertical]].lane;
+            if (col >= first)
+                include_row(&spans[col - first], k ? ci : p);
+        }
+    }
+    for (size_t i = 0; i < count; i++)
+        if (spans[i].top == NO_IDX)
+            spans[i] = (LaneSpan){0, NO_IDX, 0}; /* posizione ignota */
+    size_t used = pack_spans(spans, count);
+    /* Mantieni l'ordine genealogico delle colonne risultanti. */
+    size_t *renumber = xmalloc(used * sizeof *renumber);
+    for (size_t i = 0; i < used; i++)
+        renumber[i] = NO_IDX;
+    next = first;
+    for (size_t i = 0; i < count; i++)
+        if (renumber[spans[i].lane] == NO_IDX)
+            renumber[spans[i].lane] = next++;
+    for (size_t f = 0; f < nf; f++)
+        if (fams[f].lane >= first)
+            fams[f].lane = renumber[spans[fams[f].lane - first].lane];
+    free(renumber);
+    free(spans);
+    return next;
 }
 
 static size_t uf_find(size_t *uf, size_t x)
@@ -184,7 +274,7 @@ static size_t anon_chain_lanes(const GitData *d, size_t cc, const size_t *owners
     /* intervalli: il primo commit incontrato in ordine crescente e' il piu'
      * recente (indice minimo); la fine e' la riga del genitore del piu' vecchio
      * (o la riga stessa se il genitore non c'e' o e' fuori dal log) */
-    AnonChain *ch = xmalloc(cc * sizeof(AnonChain));
+    LaneSpan *ch = xmalloc(cc * sizeof(LaneSpan));
     size_t *slot = xmalloc(cc * sizeof(size_t));
     for (size_t ci = 0; ci < cc; ci++)
         slot[ci] = NO_IDX;
@@ -210,30 +300,7 @@ static size_t anon_chain_lanes(const GitData *d, size_t cc, const size_t *owners
             ch[slot[r]].end = e;
     }
 
-    size_t *order = xmalloc(nch * sizeof(size_t));
-    for (size_t k = 0; k < nch; k++)
-        order[k] = k;
-    g_anon = ch;
-    qsort(order, nch, sizeof(size_t), cmp_anon_top);
-
-    /* greedy: la prima corsia il cui ultimo intervallo finisce prima che questa
-     * catena cominci (corsie con intervalli sovrapposti restano distinte) */
-    size_t *lane_end = xmalloc(nch * sizeof(size_t));
-    size_t used = 0;
-    for (size_t k = 0; k < nch; k++) {
-        AnonChain *c = &ch[order[k]];
-        size_t lane = NO_IDX;
-        for (size_t j = 0; j < used; j++) {
-            if (lane_end[j] < c->top) {
-                lane = j;
-                break;
-            }
-        }
-        if (lane == NO_IDX)
-            lane = used++;
-        lane_end[lane] = c->end;
-        c->lane = lane;
-    }
+    size_t used = pack_spans(ch, nch);
     for (size_t ci = 0; ci < cc; ci++) {
         if (anon_owner(owners, ci) != NO_IDX)
             continue;
@@ -242,8 +309,6 @@ static size_t anon_chain_lanes(const GitData *d, size_t cc, const size_t *owners
 
     free(uf);
     free(slot);
-    free(order);
-    free(lane_end);
     free(ch);
     return used;
 }
@@ -406,6 +471,7 @@ void layout_build(Layout *out, const History *h)
         out->anon_lane_count = anon_count;
     }
     next += anon_count;
+    size_t first_named = next;
     size_t *stack = xmalloc(fam_count * sizeof(size_t));
     size_t sp = 0;
     for (size_t k = root_count; k-- > 0;)
@@ -427,7 +493,7 @@ void layout_build(Layout *out, const History *h)
             fams[f].assigned = true;
         }
     }
-    out->lanes = next;
+    out->lanes = pack_families(h, fams, fam_count, fam_of, first_named, next);
 
     /* --- nodi ------------------------------------------------------------- */
     for (size_t i = 0; i < n; i++) {

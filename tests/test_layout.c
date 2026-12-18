@@ -750,6 +750,45 @@ static void check_many_deleted(const char *repo, int n)
     free_layout(&data, &cfg, &hist, &lay);
 }
 
+/* A [1,2], B [3,4], C [5,6]. Il merge di B alla riga 0 ne estende
+ * l'intervallo fino a coprire A. C puo' riusare una delle due corsie. */
+static void check_named_reuse(void)
+{
+    size_t parents[][2] = {{2, 3}, {2}, {4}, {4}, {6}, {6}};
+    GitCommit commits[7] = {0};
+    for (size_t i = 0; i < 6; i++) {
+        commits[i].parent_idx = parents[i];
+        commits[i].parent_count = i == 0 ? 2 : 1;
+    }
+    GitData data = {.commit_count = 7, .commits = commits};
+    size_t owners[] = {0, 1, 0, 2, 0, 3, 0};
+    BranchNode branches[] = {
+        {.name = "main", .tip_pos = 0, .is_long_lived = true},
+        {.name = "a", .tip_pos = 1, .first_own_pos = 1},
+        {.name = "b", .tip_pos = 3, .first_own_pos = 3},
+        {.name = "c", .tip_pos = 5, .first_own_pos = 5}
+    };
+    History h = {.data = &data, .branches = branches, .branch_count = 4,
+                 .commit_owner = owners};
+    Layout lay;
+    layout_build(&lay, &h);
+    CHECK(lay.lanes == 3 && lay.nodes[0].lane == 0, "riuso: attese tre corsie");
+    CHECK(lay.nodes[1].lane != lay.nodes[2].lane, "riuso: merge sopra A");
+    CHECK(lay.nodes[3].lane == lay.nodes[1].lane ||
+          lay.nodes[3].lane == lay.nodes[2].lane, "riuso: C non compatto");
+    layout_free(&lay);
+    commits[0].parent_count = 1;
+    layout_build(&lay, &h);
+    CHECK(lay.lanes == 2 && lay.nodes[1].lane == 1 && lay.nodes[2].lane == 1 &&
+          lay.nodes[3].lane == 1, "riuso: A, B, C disgiunti");
+    layout_free(&lay);
+    parents[1][0] = 4;
+    layout_build(&lay, &h);
+    CHECK(lay.lanes == 3 && lay.nodes[1].lane != lay.nodes[2].lane,
+          "riuso: diramazione di A sopra B");
+    layout_free(&lay);
+}
+
 /* ---------- modello artificiale: ciclo di paternita' ---------------------- */
 
 /* Due famiglie che si indicano a vicenda: nessuna e' radice, quindi la visita
@@ -803,6 +842,7 @@ int main(int argc, char **argv)
 
     /* i modelli artificiali non hanno bisogno di un repository */
     check_unassigned_families();
+    check_named_reuse();
     check_empty_layout();
 
     GitData data;
