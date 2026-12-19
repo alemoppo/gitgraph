@@ -240,19 +240,19 @@ if(GG_GUI_OK)
     # gui_open.c contiene i servizi di apertura (callback del selettore e
     # normalizzazione dei percorsi) ed e' compilato sia nella GUI sia nel test
     # headless, cosi' le correzioni restano coperte senza aprire finestre.
-    add_executable(gitgraph src/gui_main.c src/gui_open.c src/winmain.c)
+    enable_language(RC)
+    add_executable(gitgraph src/gui_main.c src/gui_open.c src/winmain.c src/settings.rc)
     # Sottosistema grafico: nessuna console nera all'avvio. Gli output dei
     # comandi headless restano utilizzabili quando stdout/stderr sono rediretti.
     set_target_properties(gitgraph PROPERTIES WIN32_EXECUTABLE TRUE)
     if(MSVC)
         target_sources(gitgraph PRIVATE src/gitgraph.manifest)
     else()
-        enable_language(RC)
         target_sources(gitgraph PRIVATE src/gitgraph.rc)
         set_source_files_properties(src/gitgraph.rc PROPERTIES
             OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/gitgraph.manifest")
     endif()
-    target_link_libraries(gitgraph PRIVATE gg_core SDL3::SDL3 SDL3_ttf::SDL3_ttf)
+    target_link_libraries(gitgraph PRIVATE gg_core SDL3::SDL3 SDL3_ttf::SDL3_ttf comdlg32)
 
     add_executable(test_gui_open tests/test_gui_open.c src/gui_open.c)
     add_executable(test_gui_dpi tests/test_gui_dpi.c)
@@ -269,7 +269,7 @@ if(GG_GUI_OK)
         set_tests_properties(gui_dpi_check_${scale} PROPERTIES
             FIXTURES_REQUIRED dpi_${scale})
     endforeach()
-    target_link_libraries(test_gui_open PRIVATE gg_core SDL3::SDL3)
+    target_link_libraries(test_gui_open PRIVATE gg_core SDL3::SDL3 comdlg32)
     if(MSVC)
         target_compile_options(test_gui_open PRIVATE /W4 /utf-8)
     else()

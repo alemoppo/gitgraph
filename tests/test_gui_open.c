@@ -317,6 +317,49 @@ static void test_refcount_threads(void)
           SDL_GetAtomicInt(&last));
 }
 
+static void test_settings(const char *base)
+{
+    char roaming[MAX_PATH + 32], local[MAX_PATH + 32];
+    char old[MAX_PATH + 64], ini[MAX_PATH + 64];
+    snprintf(roaming, sizeof roaming, "%s\\Roaming", base);
+    snprintf(local, sizeof local, "%s\\Local", base);
+    snprintf(old, sizeof old, "%s\\GitGraph\\settings.txt", roaming);
+    snprintf(ini, sizeof ini, "%s\\GitGraph\\settings.ini", local);
+    SDL_Environment *env = SDL_GetEnvironment();
+    if (!SDL_SetEnvironmentVariable(env, "APPDATA", roaming, true) ||
+        !SDL_SetEnvironmentVariable(env, "LOCALAPPDATA", local, true)) {
+        CHECK(false, "ambiente isolato per le preferenze");
+        return;
+    }
+    GuiSettings s;
+    gui_settings_load(&s);
+    CHECK(!s.separate && !s.winmerge[0] && !SDL_GetPathInfo(ini, NULL),
+          "avvio senza impostazioni");
+
+    char dir[MAX_PATH + 64];
+    snprintf(dir, sizeof dir, "%s\\GitGraph", roaming);
+    const char legacy[] = "1\nC:\\Strumenti \xc3\xa8\\WinMergeU.exe";
+    CHECK(SDL_CreateDirectory(dir) && SDL_SaveFile(old, legacy, sizeof legacy - 1),
+          "preparazione preferenze precedenti");
+    gui_settings_load(&s);
+    CHECK(!s.separate && !s.winmerge[0] && !SDL_GetPathInfo(ini, NULL),
+          "il vecchio file deve essere ignorato senza migrazione");
+    snprintf(dir, sizeof dir, "%s\\GitGraph", local);
+    const char initial[] = "[Graph]\r\nCompactBranches=false\r\n\r\n"
+                           "[Tools]\r\nWinMerge=C:\\Strumenti \xc3\xa8\\WinMergeU.exe\r\n";
+    CHECK(SDL_CreateDirectory(dir) && SDL_SaveFile(ini, initial, sizeof initial - 1),
+          "preparazione INI locale");
+    gui_settings_load(&s);
+    CHECK(s.separate && !strcmp(s.winmerge, "C:\\Strumenti \xc3\xa8\\WinMergeU.exe"),
+          "lettura INI UTF-8");
+    const char edited[] = "\xEF\xBB\xBF[Tools]\nWinMerge = C:\\A=B\\wm.exe\n"
+                          "[Graph]\nCompactBranches = true\n";
+    CHECK(SDL_SaveFile(ini, edited, sizeof edited - 1), "modifica INI");
+    gui_settings_load(&s);
+    CHECK(!s.separate && !strcmp(s.winmerge, "C:\\A=B\\wm.exe") &&
+          SDL_GetPathInfo(old, NULL), "lettura INI modificato e vecchio file intatto");
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 3) {
@@ -454,6 +497,7 @@ int main(int argc, char **argv)
           got ? got : "(null)");
     free(got);
 
+    test_settings(base_norm);
     remove_tree(base);
     printf("test_gui_open: %d passati, %d falliti\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

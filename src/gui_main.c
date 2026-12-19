@@ -152,6 +152,7 @@ typedef struct {
     size_t sel_branch; /* indice del branch selezionato */
     size_t compare_base; /* primo commit della coppia, a sinistra nel diff */
     void *diff_process;
+    GuiSettings settings;
     FilterKind filter;
     size_t filter_branch; /* branch del filtro ancestrale */
     const char *repo;     /* per F5: ricaricare lo stesso repository */
@@ -197,7 +198,8 @@ typedef struct {
 /* app_open_repo() e' definita prima di questi servizi: dichiararli qui evita
  * di dover spostare il blocco dell'apertura in fondo al file. */
 static void picker_release(Picker *p);
-static bool model_load(Model *m, const char *repo, char *err, size_t err_size);
+static bool model_load(Model *m, const char *repo, const GuiSettings *settings,
+                       char *err, size_t err_size);
 static void model_free(Model *m);
 static void app_clear_selection(App *app);
 static void app_clear_search_hits(App *app);
@@ -980,7 +982,7 @@ static bool app_open_repo(Model *m, App *app, SDL_Window *win, TTF_Font *font,
 {
     char err[1024];
     Model next;
-    if (!model_load(&next, path, err, sizeof err)) {
+    if (!model_load(&next, path, &app->settings, err, sizeof err)) {
         snprintf(app->notice, sizeof app->notice, "%.255s", err);
         fprintf(stderr, "errore: %s\n", err);
         return false;
@@ -988,6 +990,7 @@ static bool app_open_repo(Model *m, App *app, SDL_Window *win, TTF_Font *font,
     char *owned = xstrdup(path);
     model_free(m);
     *m = next;
+    m->hist.data = &m->data; /* il layout puo' essere ricalcolato da Settings */
     free(app->repo_owned);
     app->repo_owned = owned;
     app->repo = app->repo_owned;
@@ -1049,7 +1052,8 @@ static void load_config(const GitData *data, GraphConfig *cfg)
     /* un file rifiutato non e' un errore: resta il solo tronco implicito */
 }
 
-static bool model_load(Model *m, const char *repo, char *err, size_t err_size)
+static bool model_load(Model *m, const char *repo, const GuiSettings *settings,
+                       char *err, size_t err_size)
 {
     memset(m, 0, sizeof *m);
     if (!gitdata_load(&m->data, repo, err, err_size))
@@ -1061,7 +1065,7 @@ static bool model_load(Model *m, const char *repo, char *err, size_t err_size)
         memset(m, 0, sizeof *m);
         return false;
     }
-    layout_build(&m->lay, &m->hist);
+    layout_build_mode(&m->lay, &m->hist, !settings->separate);
     render_build(&m->sc, &m->data, &m->hist, &m->lay, NULL);
     return true;
 }
@@ -1268,7 +1272,7 @@ static bool app_reload(Model *m, App *app)
         old_hash = xstrdup(m->data.commits[app->sel_commit].hash);
     Model next;
     char err[1024];
-    if (!model_load(&next, app->repo, err, sizeof err)) {
+    if (!model_load(&next, app->repo, &app->settings, err, sizeof err)) {
         snprintf(app->notice, sizeof app->notice, "%.255s", err);
         fprintf(stderr, "errore: %s\n", err);
         free(keep);
@@ -1278,6 +1282,7 @@ static bool app_reload(Model *m, App *app)
     }
     model_free(m);
     *m = next;
+    m->hist.data = &m->data;
     app_clear_selection(app);
     app_clear_search_hits(app);
     app->filter = FILTER_NONE;
@@ -2228,6 +2233,7 @@ typedef enum {
     TB_PANEL,
     TB_LOCAL,
     TB_CURRENT,
+    TB_SETTINGS,
     TB_RESET
 } ToolbarAction;
 
@@ -2250,6 +2256,8 @@ static float toolbar_btn_w(ToolbarAction a)
         return 58.0f;
     case TB_CURRENT:
         return 92.0f;
+    case TB_SETTINGS:
+        return 76.0f;
     case TB_RELOAD:
     case TB_UPDATE:
     case TB_RESET:
@@ -2271,6 +2279,7 @@ static const char *toolbar_btn_label(ToolbarAction a)
     case TB_PANEL: return "Details";
     case TB_LOCAL: return "Local";
     case TB_CURRENT: return "Current Pos";
+    case TB_SETTINGS: return "Settings";
     case TB_RESET: return "Default";
     default: return "";
     }
@@ -2286,7 +2295,7 @@ static ToolbarLayout toolbar_layout(int win_w)
     for (int a = TB_ZOOM_OUT; a <= TB_RESET; a++)
         tl.vis[a] = true;
     static const int hide_order[] = { TB_ZOOM_RESET, TB_LOCAL, TB_RELOAD, TB_UPDATE,
-                                      TB_RESET, TB_ZOOM_OUT, TB_ZOOM_IN, TB_CURRENT };
+                                      TB_RESET, TB_ZOOM_OUT, TB_ZOOM_IN, TB_CURRENT, TB_PANEL };
     const float gap = 4.0f;
     float bw = 0.0f;
     int nbtn = 0;
@@ -2447,6 +2456,7 @@ static void draw_toolbar_tip(SDL_Renderer *ren, TTF_Font *font, App *app, const 
                                                     : "Nascondi i rami remoti (R)"; break;
     case TB_RESET: tip = "Azzera ricerca, selezione e filtri"; break;
     case TB_CURRENT: tip = "Centra il commit corrente (HEAD)"; break;
+    case TB_SETTINGS: tip = "Colonne dei branch e percorso di WinMerge"; break;
     default: return;
     }
     ui_font_size(font, 12.0f);
@@ -3012,6 +3022,18 @@ static void handle_toolbar_click(Model *m, App *app, SDL_Window *win,
     case TB_CURRENT:
         center_head(m, app);
         break;
+    case TB_SETTINGS: {
+        bool old = app->settings.separate;
+        if (gui_settings_edit(win, &app->settings) && old != app->settings.separate) {
+            layout_free(&m->lay);
+            layout_build_mode(&m->lay, &m->hist, !app->settings.separate);
+            app->view.off_x = 0;
+            scene_rebuild(m, app);
+            if (app->sel_active)
+                app_focus_commit(m, app, app->sel_commit);
+        }
+        break;
+    }
     case TB_RESET:
         app_reset(m, app);
         app->search[0] = '\0';
@@ -3039,17 +3061,47 @@ static void select_for_diff(Model *m, App *app, size_t ci, bool ctrl)
     app->compare_base = base;
 }
 
-static void handle_diff_menu(Model *m, App *app, SDL_Window *win, float mx, float my)
+static void copy_text(App *app, const char *text, bool branch)
+{
+    if (!SDL_SetClipboardText(text))
+        snprintf(app->copy_status, sizeof app->copy_status, "Copia non riuscita");
+    else if (branch)
+        snprintf(app->copy_status, sizeof app->copy_status, "Nome branch copiato negli appunti");
+    else
+        snprintf(app->copy_status, sizeof app->copy_status, "Hash copiato negli appunti: %.8s", text);
+    app->copy_until = SDL_GetTicks() + 2000;
+}
+
+static void handle_node_menu(Model *m, App *app, SDL_Window *win, float mx, float my)
 {
     const View *v = &app->view;
-    if (app->compare_base == NO_IDX || mx < 0 || mx >= v->width ||
+    if (mx < 0 || mx >= v->width ||
         my < TOOLBAR_H || my >= TOOLBAR_H + v->height || overview_hit(m, v, mx, my))
         return;
     double x = (mx - view_margin_x(v)) / (LANE_W * v->zoom) + v->off_x;
     double y = (my - view_margin_y(v) - TOOLBAR_H) / (ROW_H * v->zoom) + v->off_y;
     size_t ci = render_commit_box_at(&m->sc, x, y, COMMIT_W / (2.0 * LANE_W),
                                      COMMIT_H / (2.0 * ROW_H));
-    if ((ci != app->compare_base && ci != app->sel_commit) || !gui_diff_menu(win))
+    bool can_diff = app->compare_base != NO_IDX &&
+                    (ci == app->compare_base || ci == app->sel_commit);
+    if (ci == NO_IDX) {
+        size_t block = render_block_at(&m->sc, x, y);
+        if (block == NO_IDX)
+            return;
+        /* Il blocco e' disegnato alla nascita del ramo, non alla punta. */
+        size_t branch = m->sc.blocks[block].branch;
+        if (branch >= m->hist.branch_count)
+            return;
+        ci = m->hist.branches[branch].tip_pos;
+    }
+    if (ci >= m->data.commit_count)
+        return;
+    GuiAction action = gui_node_menu(win, can_diff);
+    if (action == GUI_COPY) {
+        copy_text(app, m->data.commits[ci].hash, false);
+        return;
+    }
+    if (action != GUI_DIFF || !can_diff)
         return;
     app->copy_until = 0;
     if (app->diff_process || app->update) {
@@ -3059,7 +3111,7 @@ static void handle_diff_menu(Model *m, App *app, SDL_Window *win, float mx, floa
     }
     app->diff_process = gitdata_diff_start(app->repo,
         m->data.commits[app->compare_base].hash, m->data.commits[app->sel_commit].hash,
-        app->notice, sizeof app->notice);
+        app->settings.winmerge, app->notice, sizeof app->notice);
     if (app->diff_process)
         snprintf(app->notice, sizeof app->notice, "Confronto in corso...");
 }
@@ -3183,14 +3235,7 @@ static void handle_key(const SDL_KeyboardEvent *k, Model *m, App *app,
             bool branch = app->sel_is_branch && app->sel_branch < m->hist.branch_count;
             const char *text = branch ? m->hist.branches[app->sel_branch].name
                                       : m->data.commits[app->sel_commit].hash;
-            if (!SDL_SetClipboardText(text))
-                snprintf(app->copy_status, sizeof app->copy_status, "Copia non riuscita");
-            else if (branch)
-                snprintf(app->copy_status, sizeof app->copy_status, "Nome branch copiato negli appunti");
-            else
-                snprintf(app->copy_status, sizeof app->copy_status,
-                         "Hash copiato negli appunti: %.8s", text);
-            app->copy_until = SDL_GetTicks() + 2000;
+            copy_text(app, text, branch);
         }
         return;
     }
@@ -3370,6 +3415,8 @@ int main(int argc, char **argv)
     memset(&m, 0, sizeof m);
     App app;
     memset(&app, 0, sizeof app);
+    if (!headless)
+        gui_settings_load(&app.settings);
     char *repo_owned = NULL;
     char *queued_root = NULL; /* ultimo drop: applicato a DROP_COMPLETE */
     bool drop_ready = false;
@@ -3399,7 +3446,7 @@ int main(int argc, char **argv)
         goto cleanup; /* finestra chiusa dalla schermata iniziale */
     for (;;) {
         char err[1024];
-        if (model_load(&m, repo_owned, err, sizeof err)) {
+        if (model_load(&m, repo_owned, &app.settings, err, sizeof err)) {
             model_ok = true;
             break;
         }
@@ -3584,7 +3631,7 @@ int main(int argc, char **argv)
                     }
                 } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP &&
                            ev.button.button == SDL_BUTTON_RIGHT && !dragging) {
-                    handle_diff_menu(&m, &app, win, ev.button.x, ev.button.y);
+                    handle_node_menu(&m, &app, win, ev.button.x, ev.button.y);
                 } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
                            ev.button.button == SDL_BUTTON_LEFT) {
                     ctrl_click = (SDL_GetModState() & SDL_KMOD_CTRL) != 0;

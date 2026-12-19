@@ -475,6 +475,20 @@ static void check_table(const char *repo)
            lay.commit_count, lay.lanes, lay.cedge_count);
 
     layout_free(&lay);
+    size_t remote = history_find_branch(&hist, "origin/main");
+    if (remote != NO_TIP) {
+        BranchNode saved = hist.branches[remote];
+        hist.branches[remote].parent = NULL;
+        hist.branches[remote].state = PARENT_AMBIGUOUS;
+        hist.branches[remote].suggested_parent = "branch1";
+        for (int reuse = 0; reuse <= 1; reuse++) {
+            layout_build_mode(&lay, &hist, reuse != 0);
+            CHECK(lay.nodes[mi].lane == 0 && lay.nodes[remote].lane == 0,
+                  "il padre suggerito del remoto sposta il tronco (riuso=%d)", reuse);
+            layout_free(&lay);
+        }
+        hist.branches[remote] = saved;
+    }
     history_free(&hist);
     config_free(&cfg);
     gitdata_free(&data);
@@ -781,6 +795,12 @@ static void check_named_reuse(void)
     layout_build(&lay, &h);
     CHECK(lay.lanes == 2 && lay.nodes[1].lane == 1 && lay.nodes[2].lane == 1 &&
           lay.nodes[3].lane == 1, "riuso: A, B, C disgiunti");
+    layout_free(&lay);
+    layout_build_mode(&lay, &h, false);
+    CHECK(lay.lanes == 4 && lay.nodes[0].lane == 0 &&
+          lay.nodes[1].lane != lay.nodes[2].lane &&
+          lay.nodes[2].lane != lay.nodes[3].lane &&
+          lay.nodes[1].lane != lay.nodes[3].lane, "corsie dedicate");
     layout_free(&lay);
     parents[1][0] = 4;
     layout_build(&lay, &h);

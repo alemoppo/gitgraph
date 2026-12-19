@@ -610,7 +610,7 @@ static bool is_hex_hash(const char *s, size_t len)
 }
 
 void *gitdata_diff_start(const char *repo, const char *left, const char *right,
-                         char *err, size_t err_size)
+                         const char *winmerge, char *err, size_t err_size)
 {
     size_t len = left ? strlen(left) : 0;
     if (!right || (len != 40 && len != 64) || strlen(right) != len ||
@@ -647,13 +647,26 @@ void *gitdata_diff_start(const char *repo, const char *left, const char *right,
 
     /* run_git ha gia' risolto git.exe. Nessuna pipe da tenere aperta:
      * Git gestisce le cartelle temporanee anche se GitGraph viene chiuso. */
+    bool custom = winmerge && *winmerge;
     const char *args[] = {"-C", repo, "difftool", "--dir-diff", "--no-prompt",
                           "--trust-exit-code",
-                          "--no-symlinks", code == 0 ? "--gui" : "--tool=winmerge",
+                          "--no-symlinks", !custom && code == 0 ? "--gui" : "--tool=winmerge",
                           left, right, "--", NULL};
     StrBuf cmd;
     sb_init(&cmd);
     append_arg(&cmd, g_git_path, true);
+    if (custom) {
+        StrBuf option;
+        sb_init(&option);
+        sb_append(&option, "difftool.winmerge.path=");
+        sb_append(&option, winmerge);
+        for (char *p = option.data; *p; p++)
+            if (*p == '\\')
+                *p = '/';
+        append_arg(&cmd, "-c", false);
+        append_arg(&cmd, option.data, false);
+        sb_free(&option);
+    }
     for (size_t i = 0; args[i]; i++)
         append_arg(&cmd, args[i], false);
     wchar_t *exe = utf8_to_wide(g_git_path);

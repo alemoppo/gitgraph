@@ -1,0 +1,5 @@
+#define IDD_SETTINGS 201
+#define IDC_REUSE 202
+#define IDC_SEPARATE 203
+#define IDC_WINMERGE 204
+#define IDC_BROWSE 205

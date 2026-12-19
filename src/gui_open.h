@@ -12,7 +12,15 @@
 #include <stddef.h>
 
 struct SDL_Window;
-bool gui_diff_menu(struct SDL_Window *win);
+typedef enum { GUI_CANCEL, GUI_COPY, GUI_DIFF } GuiAction;
+GuiAction gui_node_menu(struct SDL_Window *win, bool can_diff);
+
+typedef struct {
+    bool separate;
+    char winmerge[1024]; /* UTF-8, vuoto = preferenze Git */
+} GuiSettings;
+void gui_settings_load(GuiSettings *settings);
+bool gui_settings_edit(struct SDL_Window *win, GuiSettings *settings);
 
 /* Copia il primo percorso restituito da SDL_ShowOpenFolderDialog().
  * Il terzo argomento di SDL_DialogFileCallback e' l'indice del filtro, NON

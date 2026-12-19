@@ -242,10 +242,12 @@ nella sezione "Rendering").
   che non possono essere una diramazione di un altro ramo.
 - **Proprietario dei commit**: ogni commit del log ha un proprietario, uno
   solo, esportato dal modello (`History.commit_owner`). I tronchi reclamano la
-  loro catena dei primi genitori per primi, nell'ordine di `[long-lived]`; poi
+  loro catena dei primi genitori per primi, nell'ordine di `[long-lived]`.
+  Un remoto omonimo in anticipo lungo la stessa catena ha precedenza sui
+  rami laterali per il tratto che prolunga il tronco. Poi
   ogni altro ramo reclama, risalendo dalla punta, i commit non ancora
   assegnati, fermandosi al primo gia' assegnato (il suo punto di diramazione).
-  Un padre reclama sempre prima dei figli, cosi' il figlio si ferma al fork e
+  Nella visita dei rami restanti il padre precede i figli, cosi' il figlio si ferma al fork e
   non risale oltre. L'ordine fra rami dello stesso gruppo usa la struttura e
   l'eta' dei rami, mai il nome. Un commit che nessun ramo reclama (la catena di
   un ramo cancellato dopo un merge: e' raggiungibile, ma non appartiene piu' a
@@ -515,6 +517,37 @@ blu con il tasto sinistro per spostare la vista o clicca altrove nella mappa
 per raggiungere quella zona. La minimappa resta visibile sotto il puntatore;
 si nasconde solo nelle viste molto piccole o senza commit.
 
+**Copy** nel menu del clic destro copia l'hash completo del commit indicato
+o della punta del branch, senza cambiare selezione. Nei blocchi con piu'
+branch vale il primo nome visualizzato. Il tasto `C` su un branch continua
+a copiarne il nome.
+
+**Settings** nella toolbar apre le preferenze della GUI:
+
+- **Reuse columns** (predefinito) riutilizza le colonne dei rami disgiunti.
+  **Use a separate column** assegna una colonna a ciascuna famiglia di
+  branch. In entrambi i casi il tronco resta a sinistra, anche se il
+  remoto in anticipo ha un padre suggerito. Con **OK** il grafo si aggiorna
+  subito, mantenendo filtro, zoom e selezione.
+- **WinMerge executable**: inserisci il percorso completo di `WinMergeU.exe`
+  oppure sceglilo con **Browse...**. Il percorso ha precedenza sulla scelta
+  dello strumento in Git. Svuota il campo per tornare alla scelta automatica.
+
+Le preferenze sono comuni ai repository e vengono salvate in
+`%LOCALAPPDATA%\GitGraph\settings.ini` (UTF-8). Se manca l'INI, la GUI usa
+i valori predefiniti e crea il file alla prima conferma con **OK**. Esempio:
+
+```ini
+[Graph]
+CompactBranches=true
+
+[Tools]
+WinMerge=C:\Program Files\WinMerge\WinMergeU.exe
+```
+
+I comandi headless usano il layout
+compatto indipendentemente dalle preferenze della GUI.
+
 **Confronto tra commit**: clicca sul primo commit, poi fai `Ctrl+clic`
 sul secondo. Un quadratino blu identifica ciascuna delle due selezioni.
 Fai clic destro su uno dei due e scegli **Check for modifications...**.
@@ -523,7 +556,7 @@ Il primo commit appare a sinistra e il secondo a destra. Un altro
 torna alla selezione singola.
 
 GitGraph esegue `git difftool --dir-diff` con i due hash completi e mostra
-in un unico confronto i file diversi. Usa `diff.guitool`, poi `diff.tool`
+in un unico confronto i file diversi. A percorso vuoto usa `diff.guitool`, poi `diff.tool`
 e, se entrambi mancano, WinMerge. Serve un programma installato che sappia
 confrontare directory e resti in esecuzione fino alla chiusura del confronto:
 Git elimina allora le cartelle temporanee. Per scegliere esplicitamente

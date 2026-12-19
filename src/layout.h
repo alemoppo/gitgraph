@@ -139,6 +139,7 @@ typedef struct {
 /* Costruisce la disposizione dal modello dei branch. Azzera `out` e ne prende
  * possesso il chiamante, che lo rilascia con layout_free(). */
 void layout_build(Layout *out, const History *h);
+void layout_build_mode(Layout *out, const History *h, bool reuse_named);
 
 void layout_free(Layout *l);
 

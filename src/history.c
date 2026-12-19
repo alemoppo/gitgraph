@@ -1699,6 +1699,33 @@ static void compute_owners(Ctx *ctx)
         if (ctx->families[roots[k]].trunk)
             claim_chain(ctx, roots[k]);
 
+    /* Un remoto che prolunga il tronco lungo i primi genitori condivide
+     * la sua corsia. Prima dei rami laterali riservagli il tratto in
+     * anticipo, senza cambiare la genealogia o il ruolo del remoto. */
+    for (size_t i = 0; i < out->branch_count; i++) {
+        const BranchNode *remote = &out->branches[i];
+        if (!remote->is_remote || remote->tip_pos >= cc)
+            continue;
+        void *entry = strmap_get(ctx->name_map, remote->canonical);
+        if (!entry)
+            continue;
+        size_t local = (size_t)(uintptr_t)entry - 1;
+        if (out->branches[local].is_remote ||
+            !out->branches[local].is_long_lived)
+            continue;
+        size_t tip = out->branches[local].tip_pos;
+        if (tip >= cc || remote->tip_pos >= tip)
+            continue;
+        size_t cur = remote->tip_pos;
+        while (cur < tip)
+            cur = first_parent(ctx, cur);
+        if (cur != tip)
+            continue;
+        for (cur = remote->tip_pos; cur < tip && out->commit_owner[cur] == NO_POS;
+             cur = first_parent(ctx, cur))
+            out->commit_owner[cur] = i;
+    }
+
     /* 2. visita in profondita' dalle radici: un padre prima dei figli */
     uint8_t *done = xcalloc(fc, 1);
     size_t *stack = xmalloc(fc * sizeof(size_t));

@@ -1363,11 +1363,11 @@ static int test_difftool(const char *repo)
     char *right = strtok(NULL, "\r\n");
     if (!left || !right || !same)
         return 2;
-    CHECK(!gitdata_diff_start(repo, left, left, err, sizeof err), "stesso commit");
-    CHECK(!gitdata_diff_start(repo, left, "--help", err, sizeof err), "hash invalido");
-    CHECK(!gitdata_diff_start(repo, left, same, err, sizeof err) &&
+    CHECK(!gitdata_diff_start(repo, left, left, NULL, err, sizeof err), "stesso commit");
+    CHECK(!gitdata_diff_start(repo, left, "--help", NULL, err, sizeof err), "hash invalido");
+    CHECK(!gitdata_diff_start(repo, left, same, NULL, err, sizeof err) &&
           strstr(err, "Nessuna differenza"), "alberi uguali: %s", err);
-    void *p = gitdata_diff_start(repo, left, right, err, sizeof err);
+    void *p = gitdata_diff_start(repo, left, right, "", err, sizeof err);
     CHECK(p, "avvio difftool: %s", err);
     if (p) {
         bool success = false;

@@ -315,6 +315,11 @@ static size_t anon_chain_lanes(const GitData *d, size_t cc, const size_t *owners
 
 void layout_build(Layout *out, const History *h)
 {
+    layout_build_mode(out, h, true);
+}
+
+void layout_build_mode(Layout *out, const History *h, bool reuse_named)
+{
     memset(out, 0, sizeof *out);
     out->anon_lane = NO_IDX;
     out->anon_lane_count = 0;
@@ -395,6 +400,10 @@ void layout_build(Layout *out, const History *h)
         fams[f].row = branch_row(b);
         fams[f].birth = (b->first_own_pos != NO_IDX) ? b->first_own_pos
                                                      : fams[f].row;
+        /* Una paternita' del remoto in anticipo non deve spostare il
+         * tronco locale. Gli archi originali restano nel modello. */
+        if (fams[f].trunk)
+            continue;
         size_t ext = NO_IDX;
         size_t sug = NO_IDX;
         for (size_t k = 0; k < fams[f].count && ext == NO_IDX; k++) {
@@ -493,7 +502,8 @@ void layout_build(Layout *out, const History *h)
             fams[f].assigned = true;
         }
     }
-    out->lanes = pack_families(h, fams, fam_count, fam_of, first_named, next);
+    out->lanes = reuse_named
+        ? pack_families(h, fams, fam_count, fam_of, first_named, next) : next;
 
     /* --- nodi ------------------------------------------------------------- */
     for (size_t i = 0; i < n; i++) {

@@ -112,7 +112,8 @@ typedef struct {
      * In layout questi commit restano nella corsia anonima, in coda.
      *
      * La regola: i tronchi reclamano la loro catena dei primi genitori
-     * nell'ordine di [long-lived]; poi ogni altro ramo reclama, risalendo
+     * nell'ordine di [long-lived], seguiti dai loro prolungamenti remoti
+     * in anticipo sui primi genitori; poi ogni altro ramo reclama, risalendo
      * dalla punta, i commit non ancora assegnati, fermandosi al primo gia'
      * assegnato (il suo punto di diramazione). Un padre reclama sempre prima
      * dei figli, cosi' il figlio si ferma al fork e non risale oltre. I nomi
