@@ -121,6 +121,11 @@ l'eseguibile sul desktop e trascinarci sopra la cartella.
 
 Conservare gli avvisi incorporati nell'eseguibile. Per leggerli da cmd:
 
+    gitgraph.exe --licenses
+
+Per sfogliarli una pagina alla volta o salvarli in UTF-8:
+
+    gitgraph.exe --licenses | more
     gitgraph.exe --licenses > licenze.txt
 
 GitGraph e' MIT. La versione portatile usa SDL3 e SDL3_ttf (zlib),

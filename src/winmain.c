@@ -15,6 +15,9 @@
 int main(int argc, char **argv);
 
 #ifdef GG_PORTABLE
+#include <fcntl.h>
+#include <io.h>
+
 int print_licenses(void)
 {
     HRSRC res = FindResourceW(NULL, MAKEINTRESOURCEW(101), MAKEINTRESOURCEW(10));
@@ -22,8 +25,38 @@ int print_licenses(void)
         return 1;
     DWORD size = SizeofResource(NULL, res);
     HGLOBAL data = LoadResource(NULL, res);
-    const void *text = data ? LockResource(data) : NULL;
-    return !text || !size || fwrite(text, 1, size, stdout) != size;
+    const char *text = data ? LockResource(data) : NULL;
+    if (!text || !size)
+        return 1;
+
+    /* Una GUI lanciata da cmd non eredita automaticamente la console.
+     * Conserva invece stdout se il chiamante ha impostato un file o pipe. */
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mode;
+    if (!GetConsoleMode(out, &mode) && GetFileType(out) != FILE_TYPE_UNKNOWN) {
+        _setmode(_fileno(stdout), _O_BINARY);
+        return fwrite(text, 1, size, stdout) != size || fflush(stdout) != 0;
+    }
+    if (!GetConsoleMode(out, &mode)) {
+        if (!AttachConsole(ATTACH_PARENT_PROCESS))
+            return 1;
+        out = GetStdHandle(STD_OUTPUT_HANDLE);
+    }
+    int count = MultiByteToWideChar(CP_UTF8, 0, text, (int)size, NULL, 0);
+    if (!count)
+        return 1;
+    wchar_t *wide = malloc((size_t)count * sizeof *wide);
+    if (!wide)
+        return 1;
+    int ok = MultiByteToWideChar(CP_UTF8, 0, text, (int)size, wide, count) == count;
+    for (int pos = 0; ok && pos < count;) {
+        DWORD written = 0;
+        DWORD chunk = count - pos > 4096 ? 4096 : (DWORD)(count - pos);
+        ok = WriteConsoleW(out, wide + pos, chunk, &written, NULL) && written;
+        pos += (int)written;
+    }
+    free(wide);
+    return !ok;
 }
 #endif
 
