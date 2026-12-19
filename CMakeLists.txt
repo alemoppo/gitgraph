@@ -110,6 +110,8 @@ set_tests_properties(make_test_repo PROPERTIES FIXTURES_SETUP testrepo)
 # ricerca del programma.
 add_test(NAME core COMMAND test_core "${GG_TEST_REPO}" "$<TARGET_FILE:fake_git>" "${GG_LONGREFS_REPO}")
 set_tests_properties(core PROPERTIES FIXTURES_REQUIRED testrepo)
+add_test(NAME go_here COMMAND "${CMAKE_COMMAND}" "-DTEST_CORE=$<TARGET_FILE:test_core>"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/go_here.cmake")
 add_test(NAME difftool COMMAND test_core "${GG_TEST_REPO}" --difftool)
 set_tests_properties(difftool PROPERTIES FIXTURES_REQUIRED testrepo
     ENVIRONMENT "GIT_CONFIG_COUNT=2;GIT_CONFIG_KEY_0=diff.guitool;GIT_CONFIG_VALUE_0=ggtest;GIT_CONFIG_KEY_1=difftool.ggtest.cmd;GIT_CONFIG_VALUE_1=test -d \"$LOCAL\" && test ! -e \"$LOCAL/wip.txt\" && test -f \"$REMOTE/wip.txt\"")

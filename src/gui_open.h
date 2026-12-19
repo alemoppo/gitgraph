@@ -12,8 +12,9 @@
 #include <stddef.h>
 
 struct SDL_Window;
-typedef enum { GUI_CANCEL, GUI_COPY, GUI_DIFF } GuiAction;
-GuiAction gui_node_menu(struct SDL_Window *win, bool can_diff);
+typedef enum { GUI_CANCEL, GUI_COPY, GUI_DIFF, GUI_GO_HERE } GuiAction;
+GuiAction gui_node_menu(struct SDL_Window *win, bool can_diff,
+                        const char *const *names, size_t count, size_t *selected);
 
 typedef struct {
     bool separate;

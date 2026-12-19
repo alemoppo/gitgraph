@@ -141,6 +141,8 @@ typedef enum {
     FILTER_ANCESTORS /* solo la storia ancestrale di un branch */
 } FilterKind;
 
+typedef enum { JOB_FETCH, JOB_PULL, JOB_GO_HERE } GitJob;
+
 typedef struct {
     View view;
     int win_w; /* dimensioni in pixel della finestra */
@@ -159,7 +161,9 @@ typedef struct {
     char *repo_owned;     /* copia di repo, sostituibile con un drag&drop */
     char notice[256];     /* ultimo messaggio (percorso non valido, ecc.) */
     SDL_Thread *update;
-    bool with_pull; /* immutabile fino alla fine del thread */
+    GitJob job; /* immutabile fino alla fine del thread */
+    char target_hash[65];
+    char *target_branch, *target_remote;
     char update_error[256]; /* letto dalla GUI solo dopo SDL_WaitThread */
     char search[128];     /* testo del campo di ricerca della toolbar */
     size_t cursor;        /* offset UTF-8 */
@@ -1320,19 +1324,24 @@ static bool app_reload(Model *m, App *app)
 static int SDLCALL update_worker(void *data)
 {
     App *app = data;
-    return gitdata_update(app->repo, app->with_pull, app->update_error,
+    if (app->job == JOB_GO_HERE)
+        return gitdata_go_here(app->repo, app->target_hash, app->target_branch,
+                               app->target_remote, app->update_error,
+                               sizeof app->update_error) ? 0 : 1;
+    return gitdata_update(app->repo, app->job == JOB_PULL, app->update_error,
                           sizeof app->update_error) ? 0 : 1;
 }
 
-static void start_update(App *app, bool with_pull)
+static void start_update(App *app, GitJob job)
 {
     if (app->update)
         return;
-    app->with_pull = with_pull;
+    app->job = job;
     app->update = SDL_CreateThread(update_worker, "git-update", app);
     if (!app->update)
         snprintf(app->notice, sizeof app->notice, "%s: %.240s",
-                 with_pull ? "Update" : "Refresh", SDL_GetError());
+                 job == JOB_GO_HERE ? "Go here" : job == JOB_PULL ? "Update" : "Refresh",
+                 SDL_GetError());
 }
 
 static void finish_update(Model *m, App *app)
@@ -1340,11 +1349,44 @@ static void finish_update(Model *m, App *app)
     int result;
     SDL_WaitThread(app->update, &result);
     app->update = NULL;
+    if (app->job == JOB_GO_HERE) {
+        app->copy_until = 0;
+        bool loaded = app_reload(m, app);
+        bool attached = app->target_branch != NULL;
+        bool expected = loaded && m->data.head_hash &&
+            (attached ? m->data.head_branch && !strcmp(m->data.head_branch, app->target_branch)
+                      : !m->data.head_branch && !strcmp(m->data.head_hash, app->target_hash));
+        char *remote = app->target_remote;
+        free(app->target_branch);
+        app->target_branch = app->target_remote = NULL;
+        if (!loaded) {
+            free(remote);
+            return;
+        }
+        if (result) {
+            SDL_strlcpy(app->notice, app->update_error, sizeof app->notice);
+        } else if (expected) {
+            app_select_commit(m, app, gitdata_find_commit(&m->data, m->data.head_hash));
+            center_head(m, app);
+            if (remote)
+                snprintf(app->notice, sizeof app->notice, "Branch attivo: %s  |  Tracking: %s",
+                         m->data.head_branch, remote);
+            else if (attached)
+                snprintf(app->notice, sizeof app->notice, "Branch attivo: %s (%.12s)",
+                         m->data.head_branch, m->data.head_hash);
+            else
+                snprintf(app->notice, sizeof app->notice, "HEAD su %.12s", m->data.head_hash);
+        } else {
+            snprintf(app->notice, sizeof app->notice, "HEAD diverso dal commit richiesto");
+        }
+        free(remote);
+        return;
+    }
     /* Anche dopo un pull rifiutato, il fetch puo' aver aggiornato i remoti. */
     if (app_reload(m, app))
         snprintf(app->notice, sizeof app->notice, "%s",
                  result ? app->update_error :
-                 (app->with_pull ? "Fetch e pull completati" : "Fetch completato"));
+                 (app->job == JOB_PULL ? "Fetch e pull completati" : "Fetch completato"));
     if (result)
         fprintf(stderr, "%s\n", app->update_error);
 }
@@ -2206,11 +2248,13 @@ static void draw_status(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
     char line[768];
     const char *notice = app->notice;
     if (app->update)
-        notice = app->with_pull ? "Fetch e pull in corso..." : "Fetch in corso...";
+        notice = app->job == JOB_GO_HERE ? "Cambio commit in corso..." :
+                 app->job == JOB_PULL ? "Fetch e pull in corso..." : "Fetch in corso...";
     if (SDL_GetTicks() < app->copy_until)
         notice = app->copy_status;
     snprintf(line, sizeof line,
-             "%s%scommit visibili: %zu   corsie: %zu   filtro: %s   selezione: %s",
+             "%s%s%scommit visibili: %zu   corsie: %zu   filtro: %s   selezione: %s",
+             m->data.head_hash && !m->data.head_branch ? "DETACHED HEAD   |   " : "",
              notice, notice[0] ? "   |   " : "",
              m->sc.dot_count, m->sc.lane_count, filt, sel);
     if (!font)
@@ -2551,7 +2595,8 @@ static void draw_toolbar(SDL_Renderer *ren, TTF_Font *font, App *app, const Mode
         for (int a = TB_ZOOM_OUT; a <= TB_RESET; a++) {
             if (!tl.vis[a])
                 continue;
-            bool active = (app->update && a == (app->with_pull ? TB_UPDATE : TB_RELOAD)) ||
+            bool active = (app->update && app->job != JOB_GO_HERE &&
+                           a == (app->job == JOB_PULL ? TB_UPDATE : TB_RELOAD)) ||
                           (a == TB_PANEL && app->panel_on) ||
                           (a == TB_LOCAL &&
                            app->filter != FILTER_NONE);
@@ -3004,10 +3049,10 @@ static void handle_toolbar_click(Model *m, App *app, SDL_Window *win,
         app_resize(m, app);
         break;
     case TB_RELOAD:
-        start_update(app, false);
+        start_update(app, JOB_FETCH);
         break;
     case TB_UPDATE:
-        start_update(app, true);
+        start_update(app, JOB_PULL);
         break;
     case TB_PANEL:
         app->panel_on = !app->panel_on;
@@ -3072,6 +3117,74 @@ static void copy_text(App *app, const char *text, bool branch)
     app->copy_until = SDL_GetTicks() + 2000;
 }
 
+static void confirm_go_here(Model *m, App *app, SDL_Window *win, size_t ci,
+                            const BranchNode *branch)
+{
+    const char *local = NULL, *remote = NULL;
+    if (branch) {
+        local = branch->canonical;
+        if (branch->is_remote) {
+            size_t bi = history_find_branch(&m->hist, local);
+            if (bi == NO_IDX || m->hist.branches[bi].is_remote)
+                remote = branch->name;
+            else
+                ci = m->hist.branches[bi].tip_pos;
+        }
+    }
+    if (ci >= m->data.commit_count)
+        return;
+    const char *hash = m->data.commits[ci].hash;
+    if (m->data.head_hash && !strcmp(hash, m->data.head_hash) &&
+        (!local || (m->data.head_branch && !strcmp(local, m->data.head_branch)))) {
+        center_head(m, app);
+        SDL_strlcpy(app->notice, "Sei gia' su questo commit", sizeof app->notice);
+        return;
+    }
+    char *message = NULL;
+    if (remote)
+        SDL_asprintf(&message, "Creare il branch locale '%s' da '%s' (%.12s) e passare a questo branch?\n\n"
+                     "Il nuovo branch seguira' il remoto.", local, remote, hash);
+    else if (branch && branch->is_remote)
+        SDL_asprintf(&message, "Passare al branch locale esistente '%s' (%.12s)?\n\n"
+                     "Nessun pull automatico. Il tracking esistente rimane invariato.",
+                     local, hash);
+    else if (local)
+        SDL_asprintf(&message, "Passare al branch locale '%s' (%.12s)?\n\n"
+                     "I nuovi commit saranno aggiunti a questo branch. Nessun pull automatico.",
+                     local, hash);
+    else
+        SDL_asprintf(&message, "Passare da %.12s a %.12s?\n\n"
+                     "Git aggiornera' i file di lavoro in modalita' detached HEAD.\n"
+                     "Nessun branch verra' spostato. Per conservare nuovi commit crea un branch.",
+                     m->data.head_hash ? m->data.head_hash : "HEAD", hash);
+    if (!message)
+        return;
+    const SDL_MessageBoxButtonData buttons[] = {
+        {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT,
+         0, "Annulla"},
+        {0, 1, "Go here"}
+    };
+    const SDL_MessageBoxData dialog = {SDL_MESSAGEBOX_WARNING, win, "GitGraph - Go here",
+                                       message, 2, buttons, NULL};
+    int choice = 0;
+    bool confirmed = SDL_ShowMessageBox(&dialog, &choice) && choice == 1;
+    SDL_free(message);
+    if (!confirmed)
+        return;
+    if (SDL_strlcpy(app->target_hash, hash, sizeof app->target_hash) >= sizeof app->target_hash) {
+        SDL_strlcpy(app->notice, "Hash non valido", sizeof app->notice);
+        return;
+    }
+    app->target_branch = local ? xstrdup(local) : NULL;
+    app->target_remote = remote ? xstrdup(remote) : NULL;
+    start_update(app, JOB_GO_HERE);
+    if (!app->update) {
+        free(app->target_branch);
+        free(app->target_remote);
+        app->target_branch = app->target_remote = NULL;
+    }
+}
+
 static void handle_node_menu(Model *m, App *app, SDL_Window *win, float mx, float my)
 {
     const View *v = &app->view;
@@ -3084,29 +3197,41 @@ static void handle_node_menu(Model *m, App *app, SDL_Window *win, float mx, floa
                                      COMMIT_H / (2.0 * ROW_H));
     bool can_diff = app->compare_base != NO_IDX &&
                     (ci == app->compare_base || ci == app->sel_commit);
+    const RenderBranchBlock *group = NULL;
     if (ci == NO_IDX) {
         size_t block = render_block_at(&m->sc, x, y);
         if (block == NO_IDX)
             return;
         /* Il blocco e' disegnato alla nascita del ramo, non alla punta. */
-        size_t branch = m->sc.blocks[block].branch;
+        group = &m->sc.blocks[block];
+        size_t branch = group->branch;
         if (branch >= m->hist.branch_count)
             return;
         ci = m->hist.branches[branch].tip_pos;
     }
     if (ci >= m->data.commit_count)
         return;
-    GuiAction action = gui_node_menu(win, can_diff);
+    size_t count = group ? group->branch_count : 0, selected = 0;
+    const char **names = count ? xmalloc(count * sizeof *names) : NULL;
+    for (size_t i = 0; i < count; i++)
+        names[i] = m->hist.branches[group->branches[i]].name;
+    GuiAction action = gui_node_menu(win, can_diff, names, count, &selected);
+    free(names);
     if (action == GUI_COPY) {
         copy_text(app, m->data.commits[ci].hash, false);
         return;
     }
-    if (action != GUI_DIFF || !can_diff)
+    if (action != GUI_GO_HERE && (action != GUI_DIFF || !can_diff))
         return;
     app->copy_until = 0;
     if (app->diff_process || app->update) {
         snprintf(app->notice, sizeof app->notice, "%s", app->update ?
                  "Attendi la fine dell'aggiornamento" : "Confronto gia' in corso");
+        return;
+    }
+    if (action == GUI_GO_HERE) {
+        const BranchNode *branch = group ? &m->hist.branches[group->branches[selected]] : NULL;
+        confirm_go_here(m, app, win, branch ? branch->tip_pos : ci, branch);
         return;
     }
     app->diff_process = gitdata_diff_start(app->repo,
@@ -3580,7 +3705,7 @@ int main(int argc, char **argv)
                 } else if (ev.type == SDL_EVENT_KEY_DOWN) {
                     if (ev.key.key == SDLK_F5) {
                         if (!ev.key.repeat)
-                            start_update(&app, false);
+                            start_update(&app, JOB_FETCH);
                     } else {
                         handle_key(&ev.key, &m, &app, win, &running);
                     }
@@ -3701,6 +3826,8 @@ cleanup:
     gitdata_diff_close(app.diff_process);
     if (app.update)
         SDL_WaitThread(app.update, NULL);
+    free(app.target_branch);
+    free(app.target_remote);
     if (app.search_focus && win)
         SDL_StopTextInput(win);
     app.search_focus = false;

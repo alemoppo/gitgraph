@@ -1,7 +1,7 @@
 /* gitdata.h - lettura della storia e aggiornamento esplicito di un repository Git.
  *
  * Tutta l'acquisizione passa da processi `git` esterni (nessuna shell, nessuna
- * libgit2). Solo gitdata_update() richiede modifiche al repository.
+ * libgit2). Update e Go here sono operazioni esplicite sul repository.
  * Gli hash sono conservati completi come identificatori interni.
  */
 #ifndef GG_GITDATA_H
@@ -94,6 +94,11 @@ bool gitdata_load(GitData *out, const char *path, char *err, size_t err_size);
 
 /* Fetch esplicito, seguito solo su richiesta da pull fast-forward. */
 bool gitdata_update(const char *repo, bool with_pull, char *err, size_t err_size);
+
+/* Senza branch: detached HEAD. Con branch: switch locale, oppure creazione
+ * con tracking quando remote indica il riferimento remoto di partenza. */
+bool gitdata_go_here(const char *repo, const char *hash, const char *branch,
+                     const char *remote, char *err, size_t err_size);
 
 /* Avvia il confronto senza attendere l'editor. NULL: errore o alberi uguali
  * (messaggio in err). Liberare il processo anche se ancora in esecuzione. */

@@ -609,6 +609,63 @@ static bool is_hex_hash(const char *s, size_t len)
     return true;
 }
 
+bool gitdata_go_here(const char *repo, const char *hash, const char *branch,
+                     const char *remote, char *err, size_t err_size)
+{
+    size_t len = hash ? strlen(hash) : 0;
+    if (!repo || !*repo || (len != 40 && len != 64) || !is_hex_hash(hash, len) ||
+        (branch && (!*branch || *branch == '-')) || (remote && (!branch || !*remote))) {
+        set_err(err, err_size, "Go here: destinazione non valida");
+        return false;
+    }
+    const char *status[] = {"-C", repo, "status", "--porcelain=v1",
+                            "--untracked-files=no", "--ignore-submodules=none", NULL};
+    StrBuf upstream;
+    sb_init(&upstream);
+    if (remote) {
+        sb_append(&upstream, "refs/remotes/");
+        sb_append(&upstream, remote);
+    }
+    const char *go[13] = {"-C", repo, "switch", "--no-overwrite-ignore",
+                          "--no-recurse-submodules", "--no-guess"};
+    size_t n = 6;
+    if (remote) {
+        go[n++] = "--track";
+        go[n++] = "-c";
+        go[n++] = branch;
+    } else if (!branch) {
+        go[n++] = "--detach";
+    }
+    go[n++] = "--";
+    go[n] = remote ? upstream.data : branch ? branch : hash;
+    StrBuf out, errors;
+    sb_init(&out);
+    sb_init(&errors);
+    bool ok = false;
+    for (int step = 0; step < 2; step++) {
+        int code;
+        sb_clear(&out);
+        sb_clear(&errors);
+        if (!run_git(step ? go : status, &out, &errors, &code, err, err_size))
+            break;
+        if (code != 0) {
+            char detail[220];
+            first_line(errors.len ? errors.data : out.data, detail, sizeof detail);
+            set_err(err, err_size, "Go here: %s", detail);
+            break;
+        }
+        if (!step && out.len) {
+            set_err(err, err_size, "Go here: modifiche locali presenti. Esegui commit o stash prima di cambiare commit.");
+            break;
+        }
+        ok = step == 1;
+    }
+    sb_free(&upstream);
+    sb_free(&out);
+    sb_free(&errors);
+    return ok;
+}
+
 void *gitdata_diff_start(const char *repo, const char *left, const char *right,
                          const char *winmerge, char *err, size_t err_size)
 {

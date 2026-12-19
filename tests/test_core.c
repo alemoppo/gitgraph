@@ -1392,6 +1392,14 @@ int main(int argc, char **argv)
     }
     if (argc == 3 && !strcmp(argv[2], "--difftool"))
         return test_difftool(argv[1]);
+    if (argc >= 4 && argc <= 6 && !strcmp(argv[2], "--go-here")) {
+        char detail[256];
+        if (gitdata_go_here(argv[1], argv[3], argc > 4 ? argv[4] : NULL,
+                            argc > 5 ? argv[5] : NULL, detail, sizeof detail))
+            return 0;
+        fprintf(stderr, "%s\n", detail);
+        return 1;
+    }
     const char *fake_git = (argc > 2) ? argv[2] : NULL;
     const char *long_refs_repo = (argc > 3) ? argv[3] : NULL;
 

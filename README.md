@@ -5,7 +5,8 @@ ispirato al Revision Graph di TortoiseSVN. C11 + SDL3/SDL3_ttf, Windows.
 
 L'apertura e la consultazione sono in sola lettura. **Update** richiede
 esplicitamente a Git di contattare il remoto e aggiornare il branch corrente
-e i file di lavoro. I comandi usano processi `git` esterni, senza shell.
+e i file di lavoro. **Go here** cambia il commit della copia di lavoro dopo
+conferma. I comandi usano processi `git` esterni, senza shell.
 
 ## Stato
 
@@ -521,6 +522,27 @@ si nasconde solo nelle viste molto piccole o senza commit.
 o della punta del branch, senza cambiare selezione. Nei blocchi con piu'
 branch vale il primo nome visualizzato. Il tasto `C` su un branch continua
 a copiarne il nome.
+
+**Go here** nel menu del clic destro aggiorna la copia di lavoro dopo
+conferma e centra HEAD. Richiede Git 2.23 o successivo.
+
+- **Commit**: esegue `git switch --detach` con l'hash completo. Se sei gia'
+  sul commit, centra la vista senza scollegare il branch.
+- **Branch locale**: esegue `git switch` sul branch. Per uscire da
+  **DETACHED HEAD** fai clic destro sul riquadro del branch e scegli
+  **Go here**, anche quando la punta coincide con il commit corrente.
+- **Branch remoto**: passa al locale omonimo, senza pull. Se manca, crea
+  un branch locale con tracking del remoto. Ad esempio, da `origin/feature`
+  crea `feature` con upstream `origin/feature`: con la configurazione Git
+  standard, dopo un commit basta `git push`. Se il branch locale esiste
+  gia', il suo upstream resta invariato. Nei riquadri con piu' nomi
+  il sottomenu permette di scegliere il branch.
+
+Prima del cambio esegui commit o stash delle modifiche ai file tracciati.
+GitGraph non forza il cambio, protegge i file ignorati da sovrascritture
+e non aggiorna ricorsivamente i submodule. La barra di stato segnala
+**DETACHED HEAD**. Per conservare eventuali nuovi commit fatti in questa
+modalita', crea un branch con `git switch -c nome` prima di spostarti.
 
 **Settings** nella toolbar apre le preferenze della GUI:
 

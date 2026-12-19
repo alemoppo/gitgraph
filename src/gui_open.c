@@ -23,8 +23,12 @@ static HWND native_window(SDL_Window *win)
                                   SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
 }
 
-GuiAction gui_node_menu(SDL_Window *win, bool can_diff)
+static wchar_t *gui_utf8_to_wide(const char *s);
+
+GuiAction gui_node_menu(SDL_Window *win, bool can_diff,
+                        const char *const *names, size_t count, size_t *selected)
 {
+    *selected = 0;
     HWND hwnd = native_window(win);
     POINT p;
     if (!hwnd || !GetCursorPos(&p))
@@ -33,11 +37,39 @@ GuiAction gui_node_menu(SDL_Window *win, bool can_diff)
     if (!menu)
         return GUI_CANCEL;
     AppendMenuW(menu, MF_STRING, GUI_COPY, L"Copy");
+    if (count > 1) {
+        HMENU choices = CreatePopupMenu();
+        if (choices && AppendMenuW(menu, MF_POPUP, (UINT_PTR)choices, L"Go here")) {
+            for (size_t i = 0; i < count; i++) {
+                char *escaped = xmalloc(2 * strlen(names[i]) + 1);
+                char *dst = escaped;
+                for (const char *p = names[i]; *p; p++) {
+                    if (*p == '&')
+                        *dst++ = '&';
+                    *dst++ = *p;
+                }
+                *dst = '\0';
+                wchar_t *label = gui_utf8_to_wide(escaped);
+                if (label)
+                    AppendMenuW(choices, MF_STRING, 100 + i, label);
+                free(label);
+                free(escaped);
+            }
+        } else if (choices) {
+            DestroyMenu(choices);
+        }
+    } else {
+        AppendMenuW(menu, MF_STRING, GUI_GO_HERE, L"Go here");
+    }
     if (can_diff)
         AppendMenuW(menu, MF_STRING, GUI_DIFF, L"Check for modifications...");
     int chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
                                 p.x, p.y, 0, hwnd, NULL);
     DestroyMenu(menu);
+    if (chosen >= 100 && (size_t)(chosen - 100) < count) {
+        *selected = (size_t)(chosen - 100);
+        return GUI_GO_HERE;
+    }
     return (GuiAction)chosen;
 }
 
