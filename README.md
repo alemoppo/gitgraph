@@ -3,6 +3,9 @@
 Visualizzatore della storia di un repository Git,
 ispirato al Revision Graph di TortoiseSVN. C11 + SDL3/SDL3_ttf, Windows.
 
+**[Scarica gitgraph.exe per Windows x64](bin/gitgraph.exe?raw=true)**.
+Basta l'eseguibile portatile e Git nel PATH. Non servono DLL aggiuntive.
+
 L'apertura e la consultazione sono in sola lettura. **Update** richiede
 esplicitamente a Git di contattare il remoto e aggiornare il branch corrente
 e i file di lavoro. **Go here** cambia il commit della copia di lavoro dopo
@@ -59,10 +62,10 @@ fermato subito da CMake con un messaggio esplicito.
 
 - Windows con Git nel PATH.
 - Un compilatore C11 e CMake >= 3.20.
-- Per la GUI (facoltativa): SDL3 e SDL3_ttf. Senza di esse si compila il solo
-  core (e i test headless).
+- La GUI portatile richiede anche G++ e scarica le dipendenze alla prima
+  configurazione. Per la GUI dinamica installare SDL3 e SDL3_ttf.
 
-### MSYS2 UCRT64 (configurazione verificata)
+### MSYS2 UCRT64 (sviluppo con DLL)
 
     pacman -S mingw-w64-ucrt-x86_64-gcc \
               mingw-w64-ucrt-x86_64-cmake \
@@ -78,11 +81,11 @@ Con [vcpkg](https://vcpkg.io) per le dipendenze future:
     cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake
     cmake --build build --config Release
 
-## Compilazione
+## Compilazione dinamica facoltativa
 
 Da MSYS2 UCRT64 (o da un prompt con gcc/cmake/ninja nel PATH):
 
-    cmake -S . -B build -G Ninja
+    cmake -S . -B build -G Ninja -DGG_PORTABLE=OFF
     cmake --build build
 
 Eseguibili prodotti: `build/gitgraph_dump` (ispezione testuale) e
@@ -95,7 +98,7 @@ PATH. Su Windows l'eseguibile usa il sottosistema grafico: all'avvio non apre
 una finestra console. In headless gli argomenti Unicode arrivano in UTF-8 e
 stdout/stderr restano redirigibili.
 
-## Versione portatile: un solo gitgraph.exe
+## Versione portatile (predefinita con MinGW-w64 x64)
 
 Per Windows x64, da un terminale con MSYS2 MINGW64, GCC/G++, CMake, Ninja
 e Git nel PATH. Alla prima configurazione servono Internet e spazio per
@@ -105,9 +108,9 @@ compilare i sorgenti delle librerie. Le versioni e gli SHA-256 sono in
     cmake -S . -B build-portable -G Ninja -DGG_PORTABLE=ON -DCMAKE_BUILD_TYPE=Release
     cmake --build build-portable --parallel 4
     ctest --test-dir build-portable --output-on-failure
-    cmake --install build-portable --component Portable --prefix build-portable/dist
+    cmake --install build-portable --component Portable --prefix bin
 
-Per i colleghi basta copiare **`build-portable/dist/gitgraph.exe`**.
+Per i colleghi basta copiare **`bin/gitgraph.exe`**.
 Servono Windows 10/11 x64 e Git nel PATH. I font sono quelli di Windows.
 L'eseguibile non e' firmato: SmartScreen potrebbe chiedere conferma.
 Se si copia il file in un repository, Git potrebbe mostrarlo tra i file
@@ -132,15 +135,6 @@ libpng, Brotli o bzip2: i font WOFF2 e le bitmap PNG incorporate nei font
 non sono supportati da questa build. Le licenze in `cmake/notices.cmake`
 si riferiscono a queste versioni e opzioni: ricontrollarle se cambiano
 librerie, configurazione o toolchain.
-
-## Eseguibile precompilato con DLL (bin/)
-
-La cartella `bin/` del repository contiene `gitgraph.exe` gia' compilato per
-Windows x64 (Release) con le DLL necessarie: SDL3, SDL3_ttf e le dipendenze
-transitive (FreeType, HarfBuzz, GLib, ...). Non serve installare SDL. Servono
-Windows 10/11 a 64 bit e **Git nel PATH** (Git non e' incluso); i testi delle
-licenze dei componenti sono in `bin/licenses/`. Questo pacchetto resta
-distinto dalla versione portatile.
 
 ## Configurazione: graph.cfg
 

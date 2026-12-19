@@ -1,38 +1,19 @@
-# gitgraph - eseguibile precompilato (Windows x64)
+# GitGraph portatile per Windows x64
 
-Questa cartella contiene `gitgraph.exe` (GUI) e le DLL necessarie:
-SDL3, SDL3_ttf e le dipendenze transitive (FreeType, HarfBuzz, GLib, ...).
-Build Release con GCC e MSYS2 MINGW64, dagli stessi sorgenti versionati
-insieme all'eseguibile.
+Copia solo [gitgraph.exe](gitgraph.exe?raw=true). Servono Windows 10/11 a
+64 bit e Git nel PATH. Le librerie sono incorporate e i font sono quelli
+di Windows. L'eseguibile non e' firmato: SmartScreen puo' chiedere conferma.
 
-## Requisiti
+Con un doppio clic si apre il repository che contiene l'eseguibile oppure
+il selettore di cartelle. Puoi anche specificare un percorso:
 
-- Windows 10/11 a 64 bit.
-- **Git nel PATH**: l'applicazione legge la storia tramite `git`; Git non e'
-  incluso in questa cartella.
-- Un font di sistema (Segoe UI va bene); senza font il grafo si vede ma le
-  etichette no.
+    gitgraph.exe "C:\progetti\repo"
 
-## Avvio
+Per leggere le licenze incorporate:
 
-Doppio clic su `gitgraph.exe`, oppure:
+    gitgraph.exe --licenses
 
-    gitgraph.exe [opzioni] [percorso-repo]
+Portions of this software are copyright (c) 2025 The FreeType Project
+(https://freetype.org). All rights reserved.
 
-La cartella dell'eseguibile contiene le DLL: non serve installare SDL. Per
-provare senza aprire una finestra:
-
-    gitgraph.exe --headless --screenshot prova.bmp [percorso-repo]
-
-## Alternativa senza DLL
-
-Questa cartella contiene la distribuzione dinamica. Per creare un solo
-eseguibile usare `GG_PORTABLE=ON` come indicato nel README principale.
-`gitgraph.exe` non e' firmato: al primo avvio SmartScreen puo'
-chiedere conferma.
-
-## Licenze
-
-I testi delle licenze dei componenti di terze parti sono nella cartella
-`licenses/`. Il codice di gitgraph non e' incluso in questa cartella: il
-repository e' la fonte.
+[Istruzioni di compilazione e utilizzo](../README.md)
