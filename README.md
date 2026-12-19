@@ -515,6 +515,21 @@ blu con il tasto sinistro per spostare la vista o clicca altrove nella mappa
 per raggiungere quella zona. La minimappa resta visibile sotto il puntatore;
 si nasconde solo nelle viste molto piccole o senza commit.
 
+**Confronto tra commit**: clicca sul primo commit, poi fai `Ctrl+clic`
+sul secondo. Un quadratino blu identifica ciascuna delle due selezioni.
+Fai clic destro su uno dei due e scegli **Check for modifications...**.
+Il primo commit appare a sinistra e il secondo a destra. Un altro
+`Ctrl+clic` su un terzo commit sostituisce il secondo; un clic semplice
+torna alla selezione singola.
+
+GitGraph esegue `git difftool --dir-diff` con i due hash completi e mostra
+in un unico confronto i file diversi. Usa `diff.guitool`, poi `diff.tool`
+e, se entrambi mancano, WinMerge. Serve un programma installato che sappia
+confrontare directory e resti in esecuzione fino alla chiusura del confronto:
+Git elimina allora le cartelle temporanee. Per scegliere esplicitamente
+WinMerge puoi usare `git config --global diff.guitool winmerge`.
+Se i contenuti coincidono, appare un messaggio nella barra di stato.
+
 **Refresh** (`F5`) esegue `git fetch` in background e rilegge il grafo.
 Aggiorna i riferimenti remoti senza eseguire il pull o modificare i file
 di lavoro. Il titolo mostra il

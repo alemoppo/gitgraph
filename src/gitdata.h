@@ -94,6 +94,13 @@ bool gitdata_load(GitData *out, const char *path, char *err, size_t err_size);
 
 /* Fetch esplicito, seguito solo su richiesta da pull fast-forward. */
 bool gitdata_update(const char *repo, bool with_pull, char *err, size_t err_size);
+
+/* Avvia il confronto senza attendere l'editor. NULL: errore o alberi uguali
+ * (messaggio in err). Liberare il processo anche se ancora in esecuzione. */
+void *gitdata_diff_start(const char *repo, const char *left, const char *right,
+                         char *err, size_t err_size);
+bool gitdata_diff_done(void *process, bool *success);
+void gitdata_diff_close(void *process);
 void gitdata_free(GitData *data);
 
 /* Indice del commit con quell'hash, o SIZE_MAX se assente. O(1): usa la mappa

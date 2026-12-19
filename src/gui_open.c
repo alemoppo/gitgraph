@@ -15,6 +15,23 @@
 #include <windows.h>
 #endif
 
+bool gui_diff_menu(SDL_Window *win)
+{
+    HWND hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(win),
+                                       SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+    POINT p;
+    if (!hwnd || !GetCursorPos(&p))
+        return false;
+    HMENU menu = CreatePopupMenu();
+    if (!menu)
+        return false;
+    bool chosen = AppendMenuW(menu, MF_STRING, 1, L"Check for modifications...") &&
+                  TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                                 p.x, p.y, 0, hwnd, NULL) == 1;
+    DestroyMenu(menu);
+    return chosen;
+}
+
 bool gui_picker_result(const char *const *filelist, int filter, char **out,
                        char *err, size_t err_size)
 {

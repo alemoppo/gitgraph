@@ -1345,6 +1345,42 @@ static void test_long_ref_names(const char *repo_path)
     gitdata_free(&d);
 }
 
+/* La fixture ha commit vuoti; lo stash aggiunge wip.txt. Il difftool
+ * di prova vede le due directory esattamente nell'ordine dei clic. */
+static int test_difftool(const char *repo)
+{
+    const char *args[] = {"git", "-C", repo, "rev-parse", "main", "main~1",
+                          "refs/stash", NULL};
+    StrBuf out, errors;
+    sb_init(&out);
+    sb_init(&errors);
+    char err[256] = "";
+    int code;
+    if (!gitdata_capture(args, &out, &errors, &code, err, sizeof err) || code)
+        return 2;
+    char *left = strtok(out.data, "\r\n");
+    char *same = strtok(NULL, "\r\n");
+    char *right = strtok(NULL, "\r\n");
+    if (!left || !right || !same)
+        return 2;
+    CHECK(!gitdata_diff_start(repo, left, left, err, sizeof err), "stesso commit");
+    CHECK(!gitdata_diff_start(repo, left, "--help", err, sizeof err), "hash invalido");
+    CHECK(!gitdata_diff_start(repo, left, same, err, sizeof err) &&
+          strstr(err, "Nessuna differenza"), "alberi uguali: %s", err);
+    void *p = gitdata_diff_start(repo, left, right, err, sizeof err);
+    CHECK(p, "avvio difftool: %s", err);
+    if (p) {
+        bool success = false;
+        DWORD wait = WaitForSingleObject(p, 15000);
+        CHECK(wait == WAIT_OBJECT_0 && gitdata_diff_done(p, &success) && success,
+              "difftool: directory o ordine errati");
+        gitdata_diff_close(p);
+    }
+    sb_free(&out);
+    sb_free(&errors);
+    return g_fail != 0;
+}
+
 int main(int argc, char **argv)
 {
 #ifdef _WIN32
@@ -1354,6 +1390,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "uso: test_core <repo-test> [finto-git] [repo-ref-lunghi]\n");
         return 2;
     }
+    if (argc == 3 && !strcmp(argv[2], "--difftool"))
+        return test_difftool(argv[1]);
     const char *fake_git = (argc > 2) ? argv[2] : NULL;
     const char *long_refs_repo = (argc > 3) ? argv[3] : NULL;
 

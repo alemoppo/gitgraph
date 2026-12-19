@@ -544,6 +544,8 @@ static bool run_git(const char *const *args, StrBuf *out, StrBuf *errout,
 /* Prima riga non vuota di un buffer, ripulita per il messaggio d'errore. */
 static void first_line(const char *s, char *dst, size_t dst_size)
 {
+    if (!dst || !dst_size)
+        return;
     size_t i = 0;
     while (s && s[i] && s[i] != '\r' && s[i] != '\n' && i + 1 < dst_size) {
         dst[i] = s[i];
@@ -605,6 +607,100 @@ static bool is_hex_hash(const char *s, size_t len)
             return false;
     }
     return true;
+}
+
+void *gitdata_diff_start(const char *repo, const char *left, const char *right,
+                         char *err, size_t err_size)
+{
+    size_t len = left ? strlen(left) : 0;
+    if (!right || (len != 40 && len != 64) || strlen(right) != len ||
+        !is_hex_hash(left, len) || !is_hex_hash(right, len) || !strcmp(left, right)) {
+        set_err(err, err_size, "Seleziona due commit diversi");
+        return NULL;
+    }
+    const char *check[] = {"-C", repo, "diff", "--quiet", "--no-ext-diff",
+                           "--no-textconv", left, right, "--", NULL};
+    const char *config[] = {"-C", repo, "config", "--get-regexp",
+                            "^diff\\.(guitool|tool)$", NULL};
+    StrBuf out, errors;
+    sb_init(&out);
+    sb_init(&errors);
+    int code;
+    HANDLE process = NULL;
+    if (!run_git(check, &out, &errors, &code, err, err_size))
+        goto done;
+    if (code != 1) {
+        if (code == 0)
+            set_err(err, err_size, "Nessuna differenza tra i due commit");
+        else
+            first_line(errors.data, err, err_size);
+        goto done;
+    }
+    sb_clear(&out);
+    sb_clear(&errors);
+    if (!run_git(config, &out, &errors, &code, err, err_size))
+        goto done;
+    if (code != 0 && code != 1) {
+        first_line(errors.data, err, err_size);
+        goto done;
+    }
+
+    /* run_git ha gia' risolto git.exe. Nessuna pipe da tenere aperta:
+     * Git gestisce le cartelle temporanee anche se GitGraph viene chiuso. */
+    const char *args[] = {"-C", repo, "difftool", "--dir-diff", "--no-prompt",
+                          "--trust-exit-code",
+                          "--no-symlinks", code == 0 ? "--gui" : "--tool=winmerge",
+                          left, right, "--", NULL};
+    StrBuf cmd;
+    sb_init(&cmd);
+    append_arg(&cmd, g_git_path, true);
+    for (size_t i = 0; args[i]; i++)
+        append_arg(&cmd, args[i], false);
+    wchar_t *exe = utf8_to_wide(g_git_path);
+    wchar_t *line = utf8_to_wide(cmd.data);
+    sb_free(&cmd);
+    STARTUPINFOW si = {0};
+    si.cb = sizeof si;
+    /* Gli script di Git for Windows richiedono descrittori validi anche
+     * quando il chiamante e' un'applicazione senza console. */
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = si.hStdOutput = si.hStdError = nul;
+    PROCESS_INFORMATION pi;
+    if (!exe || !line)
+        set_err(err, err_size, "Percorso non valido per git difftool");
+    else if (nul == INVALID_HANDLE_VALUE ||
+             !CreateProcessW(exe, line, NULL, NULL, TRUE, CREATE_NO_WINDOW,
+                             NULL, NULL, &si, &pi))
+        set_err(err, err_size, "Avvio git difftool fallito (%lu)", GetLastError());
+    else {
+        CloseHandle(pi.hThread);
+        process = pi.hProcess;
+    }
+    close_if(nul);
+    free(exe);
+    free(line);
+done:
+    sb_free(&out);
+    sb_free(&errors);
+    return process;
+}
+
+bool gitdata_diff_done(void *process, bool *success)
+{
+    if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT)
+        return false;
+    DWORD code;
+    *success = GetExitCodeProcess(process, &code) && code == 0;
+    return true;
+}
+
+void gitdata_diff_close(void *process)
+{
+    close_if(process);
 }
 
 static bool parse_commits(const StrBuf *raw, GitData *d, char *err, size_t err_size)

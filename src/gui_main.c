@@ -150,6 +150,8 @@ typedef struct {
     bool sel_is_branch; /* true: la selezione e' un branch, non un commit */
     size_t sel_commit; /* commit selezionato (per un branch: la punta) */
     size_t sel_branch; /* indice del branch selezionato */
+    size_t compare_base; /* primo commit della coppia, a sinistra nel diff */
+    void *diff_process;
     FilterKind filter;
     size_t filter_branch; /* branch del filtro ancestrale */
     const char *repo;     /* per F5: ricaricare lo stesso repository */
@@ -990,6 +992,8 @@ static bool app_open_repo(Model *m, App *app, SDL_Window *win, TTF_Font *font,
     app->repo_owned = owned;
     app->repo = app->repo_owned;
     repo_title(win, app->repo);
+    gitdata_diff_close(app->diff_process);
+    app->diff_process = NULL;
     app->copy_until = 0;
     app_clear_selection(app);
     app_clear_search_hits(app);
@@ -1076,6 +1080,7 @@ static void model_free(Model *m)
 
 static void app_clear_selection(App *app)
 {
+    app->compare_base = NO_IDX;
     app->sel_active = false;
     app->sel_is_branch = false;
     app->sel_commit = NO_IDX;
@@ -1207,6 +1212,8 @@ static void app_apply_filter(Model *m, App *app, FilterKind kind, size_t branch)
     scene_rebuild(m, app);
     if (app->sel_active && !render_has_commit(&m->sc, app->sel_commit))
         app_clear_selection(app);
+    else if (app->compare_base != NO_IDX && !render_has_commit(&m->sc, app->compare_base))
+        app->compare_base = NO_IDX;
 }
 
 static void center_head(Model *m, App *app)
@@ -1343,6 +1350,7 @@ static void app_select_commit(Model *m, App *app, size_t commit)
         return;
     app->sel_active = true;
     app->sel_is_branch = false;
+    app->compare_base = NO_IDX;
     app->sel_commit = commit;
     app->sel_branch = NO_IDX;
     app->panel_on = true;
@@ -1359,6 +1367,7 @@ static void app_select_branch(Model *m, App *app, size_t branch)
         return;
     app->sel_active = true;
     app->sel_is_branch = true;
+    app->compare_base = NO_IDX;
     app->sel_commit = tip;
     app->sel_branch = branch;
     app->panel_on = true;
@@ -2176,7 +2185,11 @@ static void draw_status(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
     } else if (app->sel_active && app->sel_commit < m->data.commit_count) {
         char sh[16];
         gitdata_short_hash(m->data.commits[app->sel_commit].hash, 8, sh);
-        snprintf(sel, sizeof sel, "commit %s", sh);
+        if (app->compare_base < m->data.commit_count)
+            snprintf(sel, sizeof sel, "%.8s -> %s (clic destro per confrontare)",
+                     m->data.commits[app->compare_base].hash, sh);
+        else
+            snprintf(sel, sizeof sel, "commit %s", sh);
     }
     char filt[220] = "nessuno";
     if (app->filter == FILTER_LOCAL)
@@ -2591,6 +2604,11 @@ static void draw_commit_card(SDL_Renderer *ren, TTF_Font *font, App *app,
     SDL_SetRenderDrawColor(ren, style.fr, style.fg, style.fb, dim ? 150 : 255);
     fill_round_rect(ren, box.x + bw, box.y + bw, box.w - 2.0f * bw,
                     box.h - 2.0f * bw, 4.0f * z - bw);
+    if (hot && !app->sel_is_branch) {
+        SDL_FRect mark = {box.x + 8 * z, box.y + 8 * z, 8 * z, 8 * z};
+        SDL_SetRenderDrawColor(ren, 33, 99, 183, 255);
+        SDL_RenderFillRect(ren, &mark);
+    }
     if (dot->head && dot->merge_target) {
         /* HEAD e destinazione di merge insieme: il corallo resta per HEAD, un
          * pallino blu indipendente segnala il merge anche su questo riquadro */
@@ -2848,7 +2866,7 @@ static void draw_frame(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
             continue;
         bool branch_selection = app->sel_active && app->sel_is_branch;
         bool hot = app->sel_active &&
-                   (d->commit == app->sel_commit ||
+                   (d->commit == app->sel_commit || d->commit == app->compare_base ||
                     (branch_selection && m->lay.commits[d->commit].owner ==
                                              app->sel_branch));
         draw_commit_card(ren, font, app, d, m->data.commits[d->commit].hash,
@@ -3004,10 +3022,52 @@ static void handle_toolbar_click(Model *m, App *app, SDL_Window *win,
     }
 }
 
+static void select_for_diff(Model *m, App *app, size_t ci, bool ctrl)
+{
+    size_t base = NO_IDX;
+    if (ctrl && app->sel_active && !app->sel_is_branch) {
+        base = app->compare_base != NO_IDX ? app->compare_base : app->sel_commit;
+        if (ci == base || ci == app->sel_commit) {
+            if (ci == app->sel_commit)
+                ci = base;
+            else
+                ci = app->sel_commit;
+            base = NO_IDX;
+        }
+    }
+    app_select_commit(m, app, ci);
+    app->compare_base = base;
+}
+
+static void handle_diff_menu(Model *m, App *app, SDL_Window *win, float mx, float my)
+{
+    const View *v = &app->view;
+    if (app->compare_base == NO_IDX || mx < 0 || mx >= v->width ||
+        my < TOOLBAR_H || my >= TOOLBAR_H + v->height || overview_hit(m, v, mx, my))
+        return;
+    double x = (mx - view_margin_x(v)) / (LANE_W * v->zoom) + v->off_x;
+    double y = (my - view_margin_y(v) - TOOLBAR_H) / (ROW_H * v->zoom) + v->off_y;
+    size_t ci = render_commit_box_at(&m->sc, x, y, COMMIT_W / (2.0 * LANE_W),
+                                     COMMIT_H / (2.0 * ROW_H));
+    if ((ci != app->compare_base && ci != app->sel_commit) || !gui_diff_menu(win))
+        return;
+    app->copy_until = 0;
+    if (app->diff_process || app->update) {
+        snprintf(app->notice, sizeof app->notice, "%s", app->update ?
+                 "Attendi la fine dell'aggiornamento" : "Confronto gia' in corso");
+        return;
+    }
+    app->diff_process = gitdata_diff_start(app->repo,
+        m->data.commits[app->compare_base].hash, m->data.commits[app->sel_commit].hash,
+        app->notice, sizeof app->notice);
+    if (app->diff_process)
+        snprintf(app->notice, sizeof app->notice, "Confronto in corso...");
+}
+
 /* Click sinistro senza trascinamento: toolbar, commit, blocco branch,
  * etichetta tag o vuoto. */
 static void handle_click(Model *m, App *app, SDL_Window *win, float mx,
-                         float my)
+                         float my, bool ctrl)
 {
     if (my < (float)TOOLBAR_H) {
         ToolbarLayout tl = toolbar_layout(app->win_w);
@@ -3035,7 +3095,7 @@ static void handle_click(Model *m, App *app, SDL_Window *win, float mx,
     size_t ci = render_commit_box_at(&m->sc, sx, sy, COMMIT_W / (2.0 * LANE_W),
                                      COMMIT_H / (2.0 * ROW_H));
     if (ci != NO_IDX) {
-        app_select_commit(m, app, ci);
+        select_for_diff(m, app, ci, ctrl);
         return;
     }
     size_t bi = render_block_at(&m->sc, sx, sy);
@@ -3361,8 +3421,7 @@ int main(int argc, char **argv)
     repo_owned = NULL;
     app.repo = app.repo_owned;
     repo_title(win, app.repo);
-    app.sel_commit = NO_IDX;
-    app.sel_branch = NO_IDX;
+    app_clear_selection(&app);
     app.filter_branch = NO_IDX;
     app.view.zoom = 1.0;
     sync_display(win, ren);
@@ -3425,6 +3484,7 @@ int main(int argc, char **argv)
     } else {
         bool dragging = false;
         bool map_drag = false;
+        bool ctrl_click = false;
         RenderPt map_grab = {0};
         bool moved = false;
         float down_x = 0, down_y = 0, last_x = 0, last_y = 0;
@@ -3436,7 +3496,7 @@ int main(int argc, char **argv)
 
         while (running) {
             SDL_Event ev = {0};
-            if (app.update || app.copy_until) {
+            if (app.update || app.copy_until || app.diff_process) {
                 /* Niente polling a riposo; durante la rete la GUI resta attiva. */
                 if (!SDL_WaitEventTimeout(&ev, 100))
                     ev.type = 0;
@@ -3522,8 +3582,12 @@ int main(int argc, char **argv)
                         app.view.off_x -= ev.wheel.x * 0.25;
                         view_clamp(&app.view, m.sc.extent_x, m.sc.extent_y);
                     }
+                } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP &&
+                           ev.button.button == SDL_BUTTON_RIGHT && !dragging) {
+                    handle_diff_menu(&m, &app, win, ev.button.x, ev.button.y);
                 } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
                            ev.button.button == SDL_BUTTON_LEFT) {
+                    ctrl_click = (SDL_GetModState() & SDL_KMOD_CTRL) != 0;
                     dragging = ev.button.y >= (float)TOOLBAR_H;
                     moved = false;
                     down_x = last_x = ev.button.x;
@@ -3541,7 +3605,7 @@ int main(int argc, char **argv)
                                      false, &map_grab);
                     else if (!moved && !overview_hit(&m, &app.view, ev.button.x, ev.button.y))
                         handle_click(&m, &app, win, ev.button.x,
-                                     ev.button.y);
+                                     ev.button.y, ctrl_click);
                     dragging = false;
                 } else if (ev.type == SDL_EVENT_MOUSE_MOTION && dragging) {
                     if (map_drag) {
@@ -3563,6 +3627,13 @@ int main(int argc, char **argv)
             } while (SDL_PollEvent(&ev));
             if (app.copy_until && SDL_GetTicks() >= app.copy_until)
                 app.copy_until = 0;
+            bool success;
+            if (app.diff_process && gitdata_diff_done(app.diff_process, &success)) {
+                gitdata_diff_close(app.diff_process);
+                app.diff_process = NULL;
+                snprintf(app.notice, sizeof app.notice, "%s", success ?
+                         "Confronto terminato" : "Errore git difftool: verifica WinMerge o diff.guitool");
+            }
             if (app.update && SDL_GetThreadState(app.update) == SDL_THREAD_COMPLETE) {
                 finish_update(&m, &app);
                 if (drop_ready && queued_root) {
@@ -3580,6 +3651,7 @@ int main(int argc, char **argv)
     }
 
 cleanup:
+    gitdata_diff_close(app.diff_process);
     if (app.update)
         SDL_WaitThread(app.update, NULL);
     if (app.search_focus && win)

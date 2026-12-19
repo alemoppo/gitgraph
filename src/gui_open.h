@@ -11,6 +11,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+struct SDL_Window;
+bool gui_diff_menu(struct SDL_Window *win);
+
 /* Copia il primo percorso restituito da SDL_ShowOpenFolderDialog().
  * Il terzo argomento di SDL_DialogFileCallback e' l'indice del filtro, NON
  * il numero di file: per la finestra cartelle va ignorato.
