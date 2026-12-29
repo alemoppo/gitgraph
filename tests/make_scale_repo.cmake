@@ -32,6 +32,7 @@ endif()
 
 set(gg_repo "${GG_BUILD_ROOT}/test-repos/${GG_SCALE_NAME}")
 set(stream "${gg_repo}.stream")
+file(MAKE_DIRECTORY "${GG_BUILD_ROOT}/test-repos")
 
 # --- stream per fast-import ---------------------------------------------------
 file(REMOVE "${stream}")
@@ -39,8 +40,12 @@ execute_process(
     COMMAND "${GG_SCALE_GEN}" "${GG_SCALE_COMMITS}" "${GG_SCALE_FEATURE}" "${GG_SCALE_SUB}" "${GG_SCALE_DEEP}"
     OUTPUT_FILE "${stream}"
     RESULT_VARIABLE rc)
-if(NOT rc EQUAL 0)
+if(NOT rc EQUAL 0 OR NOT EXISTS "${stream}")
     message(FATAL_ERROR "generazione dello stream fallita (rc=${rc})")
+endif()
+file(SIZE "${stream}" size)
+if(size EQUAL 0)
+    message(FATAL_ERROR "stream fast-import vuoto: ${stream}")
 endif()
 
 # --- repository vuoto ---------------------------------------------------------

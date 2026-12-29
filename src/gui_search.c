@@ -2,6 +2,8 @@
 #include "gui_search.h"
 
 #include <string.h>
+#include <time.h>
+#include <stdio.h>
 
 static bool is_space(char c)
 {
@@ -57,6 +59,79 @@ static bool contains_ci(const char *haystack, const char *needle, size_t nlen)
             return true;
     }
     return false;
+}
+
+static bool parse_day(const char *s, int64_t *result)
+{
+    int y, m, d;
+    if (strlen(s) != 10 || s[4] != '-' || s[7] != '-' ||
+        sscanf(s, "%4d-%2d-%2d", &y, &m, &d) != 3 || y < 1970 || y > 3000 ||
+        m < 1 || m > 12 || d < 1 || d > 31)
+        return false;
+    struct tm day = {0};
+    day.tm_year = y - 1900;
+    day.tm_mon = m - 1;
+    day.tm_mday = d;
+    *result = _mkgmtime64(&day);
+    char check[16];
+    return *result >= 0 && strftime(check, sizeof check, "%Y-%m-%d", &day) &&
+           !strcmp(check, s);
+}
+
+bool gui_query_parse(const char *text, GuiQuery *query)
+{
+    memset(query, 0, sizeof *query);
+    query->since = INT64_MIN;
+    query->until = INT64_MAX;
+    bool any = false;
+    const char *p = text;
+    while (p && *p) {
+        while (is_space(*p)) ++p;
+        if (!*p) break;
+        const char *fields[] = {"author:", "message:", "since:", "until:", "date:"};
+        size_t field = 0;
+        while (field < 5 && strncmp(p, fields[field], strlen(fields[field]))) ++field;
+        if (field == 5) return false;
+        p += strlen(fields[field]);
+        bool quoted = *p == '"';
+        if (quoted) ++p;
+        char value[128];
+        size_t len = 0;
+        while (*p && (quoted ? *p != '"' : !is_space(*p))) {
+            if (len + 1 == sizeof value) return false;
+            if (quoted && *p == '\\' && (p[1] == '"' || p[1] == '\\')) ++p;
+            value[len++] = *p++;
+        }
+        if (!len || (quoted && *p != '"')) return false;
+        if (quoted) ++p;
+        if (*p && !is_space(*p)) return false;
+        value[len] = '\0';
+        if (field < 2) {
+            char *dest = field == 0 ? query->author : query->message;
+            if (*dest) return false;
+            memcpy(dest, value, len + 1);
+        } else {
+            int64_t day;
+            if (!parse_day(value, &day)) return false;
+            if (field != 3) {
+                if (query->since != INT64_MIN) return false;
+                query->since = day;
+            }
+            if (field != 2) {
+                if (query->until != INT64_MAX) return false;
+                query->until = day + 86399;
+            }
+        }
+        any = true;
+    }
+    return any && query->since <= query->until;
+}
+
+bool gui_query_matches(const GuiQuery *q, const GitCommit *c)
+{
+    return c->date >= q->since && c->date <= q->until &&
+           (!*q->author || contains_ci(c->author, q->author, strlen(q->author))) &&
+           (!*q->message || contains_ci(c->message, q->message, strlen(q->message)));
 }
 
 GuiSearchResult gui_search_resolve(const GitData *data, const History *hist,

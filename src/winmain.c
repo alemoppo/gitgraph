@@ -1,5 +1,5 @@
 /* Punto d'ingresso dell'eseguibile Windows (sottosistema grafico).
- * main() resta il programma; qui arrivano gli argomenti UTF-16, convertiti in
+ * Qui arrivano gli argomenti UTF-16, convertiti in
  * UTF-8 prima di chiamarlo. La modalita' headless scrive sui pipe ereditati. */
 #ifndef UNICODE
 #define UNICODE
@@ -12,7 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-int main(int argc, char **argv);
+int gitgraph_main(int argc, char **argv);
 
 #ifdef GG_PORTABLE
 #include <fcntl.h>
@@ -106,7 +106,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command,
     char **argv = arguments_utf8(&argc);
     if (!argv)
         return 1;
-    int rc = main(argc, argv);
+    int rc = gitgraph_main(argc, argv);
     for (int i = 0; i < argc; i++)
         free(argv[i]);
     free(argv);

@@ -22,6 +22,7 @@
 #include "config.h"
 
 #include "util.h"
+#include <windows.h>
 
 #include <ctype.h>
 #include <errno.h>
@@ -643,9 +644,17 @@ bool config_load(GraphConfig *cfg, const char *path,
     if (!path)
         goto implicit_trunk;
     errno = 0;
-    FILE *f = fopen(path, "rb");
+    int nch = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    wchar_t *wide = xmalloc((size_t)(nch ? nch : 1) * sizeof *wide);
+    FILE *f = NULL;
+    if (nch && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, nch))
+        f = _wfopen(wide, L"rb");
+    else
+        errno = EINVAL;
+    int saved_errno = errno;
+    free(wide);
     if (!f) {
-        int open_errno = errno;
+        int open_errno = saved_errno;
         if (open_errno == ENOENT)
             goto implicit_trunk; /* graph.cfg facoltativo: si prosegue coi default */
         /* esiste ma non si puo' aprire (permessi, directory, ...): non e' la

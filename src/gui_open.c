@@ -23,8 +23,6 @@ static HWND native_window(SDL_Window *win)
                                   SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
 }
 
-static wchar_t *gui_utf8_to_wide(const char *s);
-
 GuiAction gui_node_menu(SDL_Window *win, bool can_diff,
                         const char *const *names, size_t count, size_t *selected)
 {
@@ -257,7 +255,7 @@ static char *gui_path_join(const char *dir, const char *name)
     return p;
 }
 
-static wchar_t *gui_utf8_to_wide(const char *s)
+wchar_t *gui_utf8_to_wide(const char *s)
 {
     int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
     if (n <= 0)
@@ -270,7 +268,7 @@ static wchar_t *gui_utf8_to_wide(const char *s)
     return w;
 }
 
-static char *gui_wide_to_utf8(const wchar_t *w)
+char *gui_wide_to_utf8(const wchar_t *w)
 {
     int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
     if (n <= 0)

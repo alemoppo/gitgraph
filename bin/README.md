@@ -9,6 +9,10 @@ il selettore di cartelle. Puoi anche specificare un percorso:
 
     gitgraph.exe "C:\progetti\repo"
 
+Il menu **Repository** (`Ctrl+G`) offre ricerca avanzata, modifiche locali,
+cronologia di un file e gestione dei tag locali. Il grafo segue i cambiamenti
+del repository senza fetch automatici. `F5` esegue il fetch dal remoto.
+
 Per leggere le licenze incorporate:
 
     gitgraph.exe --licenses

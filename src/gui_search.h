@@ -19,6 +19,15 @@
 #define GUI_SEARCH_NO_IDX ((size_t)-1)
 #define GUI_SEARCH_MESSAGE_MIN 2
 
+/* I campi valorizzati devono corrispondere tutti. Date del committer UTC. */
+typedef struct {
+    char author[128], message[128];
+    int64_t since, until;
+} GuiQuery;
+
+bool gui_query_parse(const char *text, GuiQuery *query);
+bool gui_query_matches(const GuiQuery *query, const GitCommit *commit);
+
 typedef enum {
     GUI_SEARCH_NONE,
     GUI_SEARCH_BRANCH,

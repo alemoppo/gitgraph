@@ -38,6 +38,7 @@ add_library(gg_core STATIC
     src/layout.c
     src/render.c
     src/gui_search.c
+    src/repo_tools.c
 )
 target_include_directories(gg_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
@@ -131,6 +132,10 @@ add_test(NAME render COMMAND test_render "${GG_TEST_REPO}")
 set_tests_properties(render PROPERTIES FIXTURES_REQUIRED testrepo)
 
 add_test(NAME gui_search COMMAND test_gui_search)
+add_executable(test_repo_tools tests/test_repo_tools.c)
+target_link_libraries(test_repo_tools PRIVATE gg_core)
+add_test(NAME repo_tools COMMAND "${CMAKE_COMMAND}"
+    "-DTEST_TOOLS=$<TARGET_FILE:test_repo_tools>" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/repo_tools.cmake")
 
 # Invarianza per rinomina: la genealogia non deve dipendere dall'ordine
 # alfabetico dei nomi. Il test rinomina i riferimenti in memoria (stessi commit,
@@ -247,7 +252,9 @@ if(GG_GUI_OK)
     # normalizzazione dei percorsi) ed e' compilato sia nella GUI sia nel test
     # headless, cosi' le correzioni restano coperte senza aprire finestre.
     enable_language(RC)
-    add_executable(gitgraph src/gui_main.c src/gui_open.c src/winmain.c src/settings.rc)
+    add_executable(gitgraph src/gui_main.c src/gui_open.c src/gui_tools.c src/winmain.c src/settings.rc)
+    add_test(NAME gui_unicode COMMAND "${CMAKE_COMMAND}"
+        "-DGITGRAPH=$<TARGET_FILE:gitgraph>" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/gui_unicode.cmake")
     # Sottosistema grafico: nessuna console nera all'avvio. Gli output dei
     # comandi headless restano utilizzabili quando stdout/stderr sono rediretti.
     set_target_properties(gitgraph PROPERTIES WIN32_EXECUTABLE TRUE)

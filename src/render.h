@@ -103,6 +103,9 @@ typedef struct {
     RenderLineKind kind;
 } RenderLine;
 
+#define RENDER_BATCH 64
+typedef struct { double x0, y0, x1, y1; } RenderBounds;
+
 typedef struct {
     RenderPt p;
     size_t lane;
@@ -157,6 +160,9 @@ typedef struct {
     RenderDot *dots;
     size_t dot_count;
     RenderLine *lines;
+    RenderBounds *bounds, *batches;
+    size_t *dot_by_commit;
+    size_t commit_count;
     size_t line_count;
     RenderAnchor *anchors;
     size_t anchor_count;

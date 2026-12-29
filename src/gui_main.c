@@ -13,7 +13,7 @@
  *
  * Il disegno vero e proprio e' qui; la geometria della scena (corsie, righe,
  * archi, blocchi dei branch, ancore dei tag) e la ricerca sotto il puntatore
- * sono in render.c, senza SDL. Solo Update richiede fetch e pull.
+ * sono in render.c, senza SDL. Refresh e Update richiedono un fetch esplicito.
  *
  * Comandi: click sinistro su un commit, su un blocco branch o su un'etichetta
  * tag per selezionare, click nel vuoto per deselezionare, C per copiare
@@ -30,17 +30,16 @@
 #include "gui_dpi.h"
 #include "gui_open.h"
 #include "gui_search.h"
+#include "gui_tools.h"
+#include "repo_tools.h"
 #include "history.h"
 #include "layout.h"
 #include "render.h"
 #include "util.h"
 
 #include <SDL3/SDL.h>
-/* SDL_main.h converte argv in UTF-8 su Windows: gui_repo_root() si aspetta
- * UTF-8, quindi senza questo include un percorso con accenti passato da CLI
- * verrebbe interpretato con la code page ANSI. */
 #ifdef _WIN32
-/* winmain.c e' l'entry point del sottosistema Windows e chiama main(). */
+/* Lascia al CRT la chiamata a WinMain, che converte gli argomenti in UTF-8. */
 #define SDL_MAIN_HANDLED
 #endif
 #include <SDL3/SDL_main.h>
@@ -122,6 +121,7 @@ typedef struct {
     Layout lay;
     Render sc;
     SDL_Texture *overview;
+    GitWatch *watch;
 } Model;
 
 /* Cache delle texture di testo delle etichette, con politica LRU semplice:
@@ -141,7 +141,7 @@ typedef enum {
     FILTER_ANCESTORS /* solo la storia ancestrale di un branch */
 } FilterKind;
 
-typedef enum { JOB_FETCH, JOB_PULL, JOB_GO_HERE } GitJob;
+typedef enum { JOB_FETCH, JOB_PULL, JOB_GO_HERE, JOB_HISTORY } GitJob;
 
 typedef struct {
     View view;
@@ -164,6 +164,9 @@ typedef struct {
     GitJob job; /* immutabile fino alla fine del thread */
     char target_hash[65];
     char *target_branch, *target_remote;
+    char *history_path;
+    StrBuf history_hashes;
+    char *result_file;
     char update_error[256]; /* letto dalla GUI solo dopo SDL_WaitThread */
     char search[128];     /* testo del campo di ricerca della toolbar */
     size_t cursor;        /* offset UTF-8 */
@@ -258,7 +261,7 @@ static void print_help(void)
            "         F3/Shift+F3 o Invio = risultato di ricerca successivo/\n"
            "         precedente,\n"
            "         frecce/rotella = scorrimento, Ctrl+rotella = zoom\n"
-           "toolbar: ricerca (Ctrl+F, Invio), -, +, 1:1, Refresh, Update (fetch e pull --ff-only),\n"
+           "toolbar: ricerca (Ctrl+F, Invio), Repository (Ctrl+G), Refresh, Update (fast-forward),\n"
            "         Details, Local, Current Pos (centra HEAD), Default\n");
 }
 
@@ -999,6 +1002,7 @@ static bool app_open_repo(Model *m, App *app, SDL_Window *win, TTF_Font *font,
     app->repo_owned = owned;
     app->repo = app->repo_owned;
     repo_title(win, app->repo);
+    m->watch = gitwatch_open(m->data.repo_path);
     gitdata_diff_close(app->diff_process);
     app->diff_process = NULL;
     app->copy_until = 0;
@@ -1014,6 +1018,7 @@ static bool app_open_repo(Model *m, App *app, SDL_Window *win, TTF_Font *font,
     if (app->search_focus && win)
         SDL_StopTextInput(win);
     app->search_focus = false;
+    render_build(&m->sc, &m->data, &m->hist, &m->lay, NULL);
     prepare_graph_labels(&m->sc, font);
     app_resize(m, app);
     app->notice[0] = '\0';
@@ -1070,12 +1075,12 @@ static bool model_load(Model *m, const char *repo, const GuiSettings *settings,
         return false;
     }
     layout_build_mode(&m->lay, &m->hist, !settings->separate);
-    render_build(&m->sc, &m->data, &m->hist, &m->lay, NULL);
     return true;
 }
 
 static void model_free(Model *m)
 {
+    gitwatch_close(m->watch);
     if (m->overview)
         SDL_DestroyTexture(m->overview);
     render_free(&m->sc);
@@ -1097,6 +1102,8 @@ static void app_clear_selection(App *app)
 
 static void app_clear_search_hits(App *app)
 {
+    free(app->result_file);
+    app->result_file = NULL;
     free(app->search_hits);
     app->search_hits = NULL;
     app->search_hit_count = 0;
@@ -1160,17 +1167,9 @@ static void app_focus_point(Model *m, App *app, double x, double y)
  * il nodo e' gia' visibile. */
 static void app_focus_commit(Model *m, App *app, size_t commit)
 {
-    if (commit >= m->data.commit_count)
+    if (!render_has_commit(&m->sc, commit))
         return;
-    const RenderDot *dot = NULL;
-    for (size_t i = 0; i < m->sc.dot_count; i++) {
-        if (m->sc.dots[i].commit == commit) {
-            dot = &m->sc.dots[i];
-            break;
-        }
-    }
-    if (!dot)
-        return;
+    const RenderDot *dot = &m->sc.dots[m->sc.dot_by_commit[commit]];
     app_focus_point(m, app, (double)dot->p.x, (double)dot->p.y);
 }
 
@@ -1236,15 +1235,12 @@ static void center_head(Model *m, App *app)
         snprintf(app->notice, sizeof app->notice, "Filtro rimosso per mostrare HEAD");
     }
     View *v = &app->view;
-    for (size_t i = 0; i < m->sc.dot_count; i++) {
-        const RenderDot *d = &m->sc.dots[i];
-        if (!d->head)
-            continue;
+    if (render_has_commit(&m->sc, ci)) {
+        const RenderDot *d = &m->sc.dots[m->sc.dot_by_commit[ci]];
         v->center_edges = true;
         v->off_x = d->p.x - view_span_x(v) / 2;
         v->off_y = d->p.y + (view_margin_y(v) - v->height / 2.0) / (ROW_H * v->zoom);
         view_clamp(v, m->sc.extent_x, m->sc.extent_y);
-        return;
     }
 }
 
@@ -1284,11 +1280,20 @@ static bool app_reload(Model *m, App *app)
         free(old_hash);
         return false;
     }
+    if (m->watch)
+        next.watch = gitwatch_open(next.data.repo_path);
+    /* Gli indici del modello cambiano anche per un solo nuovo commit.
+     * Conserva la coppia del confronto e i risultati ancora disponibili. */
+    size_t compare = app->compare_base < m->data.commit_count ?
+        gitdata_find_commit(&next.data, m->data.commits[app->compare_base].hash) : NO_IDX;
+    for (size_t i = 0; i < app->search_hit_count; ++i) {
+        size_t ci = app->search_hits[i];
+        app->search_hits[i] = gitdata_find_commit(&next.data, m->data.commits[ci].hash);
+    }
     model_free(m);
     *m = next;
     m->hist.data = &m->data;
     app_clear_selection(app);
-    app_clear_search_hits(app);
     app->filter = FILTER_NONE;
     app->filter_branch = NO_IDX;
     if (kind == FILTER_LOCAL) {
@@ -1301,6 +1306,16 @@ static bool app_reload(Model *m, App *app)
         }
     }
     scene_rebuild(m, app);
+    size_t count = 0, pos = 0;
+    for (size_t i = 0; i < app->search_hit_count; ++i) {
+        size_t ci = app->search_hits[i];
+        if (!render_has_commit(&m->sc, ci)) continue;
+        if (i <= app->search_hit_pos) pos = count;
+        app->search_hits[count++] = ci;
+    }
+    app->search_hit_count = count;
+    app->search_hit_pos = pos;
+    if (!count) app_clear_search_hits(app);
     if (old_sel) {
         if (old_sel_branch && old_branch) {
             size_t bi = history_find_branch(&m->hist, old_branch);
@@ -1312,6 +1327,8 @@ static bool app_reload(Model *m, App *app)
                 app_select_commit(m, app, ci);
         }
     }
+    if (app->sel_active && !app->sel_is_branch && render_has_commit(&m->sc, compare))
+        app->compare_base = compare;
     free(keep);
     free(old_branch);
     free(old_hash);
@@ -1324,6 +1341,8 @@ static bool app_reload(Model *m, App *app)
 static int SDLCALL update_worker(void *data)
 {
     App *app = data;
+    if (app->job == JOB_HISTORY)
+        return repo_history(app->repo, app->history_path, &app->history_hashes) ? 0 : 1;
     if (app->job == JOB_GO_HERE)
         return gitdata_go_here(app->repo, app->target_hash, app->target_branch,
                                app->target_remote, app->update_error,
@@ -1340,8 +1359,45 @@ static void start_update(App *app, GitJob job)
     app->update = SDL_CreateThread(update_worker, "git-update", app);
     if (!app->update)
         snprintf(app->notice, sizeof app->notice, "%s: %.240s",
-                 job == JOB_GO_HERE ? "Go here" : job == JOB_PULL ? "Update" : "Refresh",
+                 job == JOB_GO_HERE ? "Go here" : job == JOB_HISTORY ? "File history" :
+                 job == JOB_PULL ? "Update" : "Refresh",
                  SDL_GetError());
+}
+
+static void app_show_search_hit(Model *m, App *app);
+
+static void finish_history(Model *m, App *app, int result)
+{
+    const StrBuf *log = &app->history_hashes;
+    if (result) {
+        SDL_strlcpy(app->notice, log->data, sizeof app->notice);
+    } else {
+        size_t *hits = xmalloc((log->len / 40 + 1) * sizeof *hits);
+        size_t n = 0;
+        for (size_t pos = 0; pos < log->len;) {
+            const char *hash = log->data + pos;
+            size_t ci = gitdata_find_commit(&m->data, hash);
+            if (ci != NO_IDX && render_has_commit(&m->sc, ci)) hits[n++] = ci;
+            pos += strlen(hash) + 1;
+        }
+        if (n) {
+            app_clear_search_hits(app);
+            app->search[0] = '\0';
+            app->cursor = 0;
+            app->select_all = false;
+            app->result_file = xstrdup(app->history_path);
+            app->search_hits = hits;
+            app->search_hit_count = n;
+            app_show_search_hit(m, app);
+        } else {
+            free(hits);
+            SDL_strlcpy(app->notice, log->len ? "Nessun commit del file visibile nel grafo" :
+                        "Nessuna cronologia del file da HEAD", sizeof app->notice);
+        }
+    }
+    free(app->history_path);
+    app->history_path = NULL;
+    sb_free(&app->history_hashes);
 }
 
 static void finish_update(Model *m, App *app)
@@ -1349,13 +1405,17 @@ static void finish_update(Model *m, App *app)
     int result;
     SDL_WaitThread(app->update, &result);
     app->update = NULL;
+    if (app->job == JOB_HISTORY) {
+        finish_history(m, app, result);
+        return;
+    }
     if (app->job == JOB_GO_HERE) {
         app->copy_until = 0;
         bool loaded = app_reload(m, app);
         bool attached = app->target_branch != NULL;
-        bool expected = loaded && m->data.head_hash &&
+        bool expected = loaded && m->data.head_hash && !strcmp(m->data.head_hash, app->target_hash) &&
             (attached ? m->data.head_branch && !strcmp(m->data.head_branch, app->target_branch)
-                      : !m->data.head_branch && !strcmp(m->data.head_hash, app->target_hash));
+                      : !m->data.head_branch);
         char *remote = app->target_remote;
         free(app->target_branch);
         app->target_branch = app->target_remote = NULL;
@@ -1382,11 +1442,11 @@ static void finish_update(Model *m, App *app)
         free(remote);
         return;
     }
-    /* Anche dopo un pull rifiutato, il fetch puo' aver aggiornato i remoti. */
+    /* Anche dopo un merge rifiutato, il fetch puo' aver aggiornato i remoti. */
     if (app_reload(m, app))
         snprintf(app->notice, sizeof app->notice, "%s",
                  result ? app->update_error :
-                 (app->job == JOB_PULL ? "Fetch e pull completati" : "Fetch completato"));
+                 (app->job == JOB_PULL ? "Aggiornamento completato" : "Fetch completato"));
     if (result)
         fprintf(stderr, "%s\n", app->update_error);
 }
@@ -1442,11 +1502,6 @@ static void app_zoom(Model *m, App *app, float factor)
     }
 }
 
-static bool search_visible_commit(size_t commit, void *ctx)
-{
-    return render_has_commit((const Render *)ctx, commit);
-}
-
 static void search_set_hit_notice(Model *m, App *app)
 {
     if (!app->search_hits || app->search_hit_pos >= app->search_hit_count)
@@ -1460,8 +1515,9 @@ static void search_set_hit_notice(Model *m, App *app)
     char preview[48];
     gui_search_first_line(c->message, preview, sizeof preview);
     snprintf(app->notice, sizeof app->notice,
-             "ricerca: [%zu/%zu] %s %s (F3/Shift+F3)",
-             app->search_hit_pos + 1, app->search_hit_count, sh, preview);
+             "%s [%zu/%zu] %s %s (F3/Shift+F3)",
+             app->result_file ? "File" : "ricerca:", app->search_hit_pos + 1,
+             app->search_hit_count, sh, app->result_file ? app->result_file : preview);
 }
 
 static void app_show_search_hit(Model *m, App *app)
@@ -1539,24 +1595,31 @@ static bool app_apply_search(Model *m, App *app, const char *query, char *err,
         break;
     case GUI_SEARCH_TOO_SHORT:
     case GUI_SEARCH_NOT_FOUND: {
-        size_t visible = gui_search_message_collect(
-            &m->data, shown, search_visible_commit, (void *)&m->sc, NULL, 0);
-        if (visible > 0) {
-            size_t *hits = xmalloc(visible * sizeof *hits);
-            size_t got = gui_search_message_collect(
-                &m->data, shown, search_visible_commit, (void *)&m->sc, hits,
-                visible);
-            if (got > 0) {
-                app->search_hits = hits;
-                app->search_hit_count = got;
-                app->search_hit_pos = 0;
-                app_show_search_hit(m, app);
-                return true;
-            }
-            free(hits);
+        const char *p = shown + strspn(shown, " \t");
+        bool advanced = !strncmp(p, "author:", 7) || !strncmp(p, "message:", 8) ||
+                        !strncmp(p, "since:", 6) || !strncmp(p, "until:", 6) ||
+                        !strncmp(p, "date:", 5);
+        GuiQuery filters;
+        if (advanced && !gui_query_parse(p, &filters)) {
+            snprintf(msg, sizeof msg, "Filtri non validi: author: message: since: until: date: (YYYY-MM-DD)");
+            break;
         }
-        size_t all = gui_search_message_collect(&m->data, shown, NULL, NULL,
-                                                NULL, 0);
+        size_t all = 0, got = 0;
+        size_t *hits = xmalloc((m->sc.dot_count + 1) * sizeof *hits);
+        for (size_t i = 0; i < m->data.commit_count; ++i) {
+            const GitCommit *c = &m->data.commits[i];
+            if (!(advanced ? gui_query_matches(&filters, c) : gui_search_message_matches(c, shown)))
+                continue;
+            ++all;
+            if (render_has_commit(&m->sc, i)) hits[got++] = i;
+        }
+        if (got) {
+            app->search_hits = hits;
+            app->search_hit_count = got;
+            app_show_search_hit(m, app);
+            return true;
+        }
+        free(hits);
         if (all > 0) {
             snprintf(msg, sizeof msg,
                      "ricerca: '%s' non visibile con il filtro attivo",
@@ -1941,7 +2004,7 @@ static void draw_search_list(SDL_Renderer *ren, TTF_Font *font, Model *m,
                      ? app->search_hit_pos
                      : 0;
     char hdr[64];
-    snprintf(hdr, sizeof hdr, "RISULTATI  %zu/%zu", pos + 1,
+    snprintf(hdr, sizeof hdr, "%s  %zu/%zu", app->result_file ? "FILE" : "RISULTATI", pos + 1,
              app->search_hit_count);
     ui_font_size(font, 9.5f);
     TTF_SetFontStyle(font, TTF_STYLE_BOLD);
@@ -2248,8 +2311,9 @@ static void draw_status(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
     char line[768];
     const char *notice = app->notice;
     if (app->update)
-        notice = app->job == JOB_GO_HERE ? "Cambio commit in corso..." :
-                 app->job == JOB_PULL ? "Fetch e pull in corso..." : "Fetch in corso...";
+        notice = app->job == JOB_HISTORY ? "Lettura cronologia file..." :
+                 app->job == JOB_GO_HERE ? "Cambio commit in corso..." :
+                 app->job == JOB_PULL ? "Aggiornamento in corso..." : "Fetch in corso...";
     if (SDL_GetTicks() < app->copy_until)
         notice = app->copy_status;
     snprintf(line, sizeof line,
@@ -2272,6 +2336,7 @@ typedef enum {
     TB_ZOOM_OUT,
     TB_ZOOM_IN,
     TB_ZOOM_RESET,
+    TB_REPOSITORY,
     TB_RELOAD,
     TB_UPDATE,
     TB_PANEL,
@@ -2299,6 +2364,7 @@ static float toolbar_btn_w(ToolbarAction a)
     case TB_LOCAL:
         return 58.0f;
     case TB_CURRENT:
+    case TB_REPOSITORY:
         return 92.0f;
     case TB_SETTINGS:
         return 76.0f;
@@ -2318,6 +2384,7 @@ static const char *toolbar_btn_label(ToolbarAction a)
     case TB_ZOOM_OUT: return "-";
     case TB_ZOOM_IN: return "+";
     case TB_ZOOM_RESET: return "1:1";
+    case TB_REPOSITORY: return "Repository";
     case TB_RELOAD: return "Refresh";
     case TB_UPDATE: return "Update";
     case TB_PANEL: return "Details";
@@ -2339,7 +2406,8 @@ static ToolbarLayout toolbar_layout(int win_w)
     for (int a = TB_ZOOM_OUT; a <= TB_RESET; a++)
         tl.vis[a] = true;
     static const int hide_order[] = { TB_ZOOM_RESET, TB_LOCAL, TB_RELOAD, TB_UPDATE,
-                                      TB_RESET, TB_ZOOM_OUT, TB_ZOOM_IN, TB_CURRENT, TB_PANEL };
+                                      TB_RESET, TB_ZOOM_OUT, TB_ZOOM_IN, TB_CURRENT, TB_PANEL,
+                                      TB_SETTINGS };
     const float gap = 4.0f;
     float bw = 0.0f;
     int nbtn = 0;
@@ -2492,8 +2560,9 @@ static void draw_toolbar_tip(SDL_Renderer *ren, TTF_Font *font, App *app, const 
     case TB_ZOOM_OUT: tip = "Riduci lo zoom (-)"; break;
     case TB_ZOOM_IN: tip = "Aumenta lo zoom (+)"; break;
     case TB_ZOOM_RESET: tip = "Riporta lo zoom al 100%"; break;
+    case TB_REPOSITORY: tip = "Ricerca avanzata, modifiche locali, cronologia file e tag (Ctrl+G)"; break;
     case TB_RELOAD: tip = "Esegui git fetch e aggiorna il grafo (F5)"; break;
-    case TB_UPDATE: tip = "Esegui git fetch e git pull --ff-only"; break;
+    case TB_UPDATE: tip = "Fetch e avanzamento fast-forward verso l'upstream"; break;
     case TB_PANEL: tip = app->panel_on ? "Nascondi i dettagli (Tab)"
                                        : "Mostra i dettagli (Tab)"; break;
     case TB_LOCAL: tip = app->filter == FILTER_LOCAL ? "Mostra anche i rami remoti (R)"
@@ -2595,7 +2664,7 @@ static void draw_toolbar(SDL_Renderer *ren, TTF_Font *font, App *app, const Mode
         for (int a = TB_ZOOM_OUT; a <= TB_RESET; a++) {
             if (!tl.vis[a])
                 continue;
-            bool active = (app->update && app->job != JOB_GO_HERE &&
+            bool active = (app->update && (app->job == JOB_PULL || app->job == JOB_FETCH) &&
                            a == (app->job == JOB_PULL ? TB_UPDATE : TB_RELOAD)) ||
                           (a == TB_PANEL && app->panel_on) ||
                           (a == TB_LOCAL &&
@@ -2859,19 +2928,15 @@ static void draw_frame(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
     /* Gli archi passano sotto i riquadri. */
     for (size_t i = 0; i < m->sc.line_count; i++) {
         const RenderLine *ln = &m->sc.lines[i];
-        double lo = ln->pts[0].y, hi = ln->pts[0].y, lox = ln->pts[0].x,
-               hix = ln->pts[0].x;
-        for (size_t k = 1; k < ln->n; k++) {
-            if (ln->pts[k].y < lo)
-                lo = ln->pts[k].y;
-            if (ln->pts[k].y > hi)
-                hi = ln->pts[k].y;
-            if (ln->pts[k].x < lox)
-                lox = ln->pts[k].x;
-            if (ln->pts[k].x > hix)
-                hix = ln->pts[k].x;
+        if (!(i % RENDER_BATCH)) {
+            const RenderBounds *group = &m->sc.batches[i / RENDER_BATCH];
+            if (group->y1 < r0 || group->y0 > r1 || group->x1 < c0 || group->x0 > c1) {
+                i += RENDER_BATCH - 1;
+                continue;
+            }
         }
-        if (hi < r0 || lo > r1 || hix < c0 || lox > c1)
+        const RenderBounds *b = &m->sc.bounds[i];
+        if (b->y1 < r0 || b->y0 > r1 || b->x1 < c0 || b->x0 > c1)
             continue;
         bool hot = false, dim = false;
         if (app->sel_active) {
@@ -2908,10 +2973,16 @@ static void draw_frame(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
         stroke_path(ren, v, ln, w);
     }
 
-    for (size_t i = 0; i < m->sc.dot_count; i++) {
+    size_t start = 0, end = m->sc.dot_count;
+    while (start < end) {
+        size_t mid = start + (end - start) / 2;
+        if ((double)m->sc.dots[mid].row < r0)
+            start = mid + 1;
+        else
+            end = mid;
+    }
+    for (size_t i = start; i < m->sc.dot_count; i++) {
         const RenderDot *d = &m->sc.dots[i];
-        if ((double)d->row < r0)
-            continue;
         if ((double)d->row > r1)
             break;
         if (d->p.x < c0 || d->p.x > c1)
@@ -3048,6 +3119,39 @@ static void handle_toolbar_click(Model *m, App *app, SDL_Window *win,
         app->view.zoom = 1.0;
         app_resize(m, app);
         break;
+    case TB_REPOSITORY: {
+        if (app->update) {
+            SDL_strlcpy(app->notice, "Attendi la fine dell'operazione Git", sizeof app->notice);
+            break;
+        }
+        size_t ci = app->sel_active ? app->sel_commit :
+                    m->data.head_hash ? gitdata_find_commit(&m->data, m->data.head_hash) : NO_IDX;
+        char *text = NULL;
+        RepoAction action = gui_repo_menu(win, &m->data, &ci, &text);
+        if (action == TOOL_RELOAD) {
+            app_reload(m, app);
+        } else if (action == TOOL_SELECT) {
+            if (!render_has_commit(&m->sc, ci))
+                app_apply_filter(m, app, FILTER_NONE, NO_IDX);
+            app_clear_search_hits(app);
+            app_select_commit(m, app, ci);
+            app->notice[0] = '\0';
+        } else if (action == TOOL_SEARCH) {
+            char err[256];
+            app_apply_search(m, app, text, err, sizeof err);
+        } else if (action == TOOL_FILE) {
+            app->history_path = text;
+            sb_init(&app->history_hashes);
+            start_update(app, JOB_HISTORY);
+            if (app->update) text = NULL;
+            else {
+                app->history_path = NULL;
+                sb_free(&app->history_hashes);
+            }
+        }
+        free(text);
+        break;
+    }
     case TB_RELOAD:
         start_update(app, JOB_FETCH);
         break;
@@ -3298,6 +3402,10 @@ static void handle_key(const SDL_KeyboardEvent *k, Model *m, App *app,
 {
     View *v = &app->view;
     bool ctrl = (k->mod & SDL_KMOD_CTRL) != 0;
+    if (ctrl && k->key == SDLK_G) {
+        if (!k->repeat) handle_toolbar_click(m, app, win, TB_REPOSITORY);
+        return;
+    }
     if (ctrl && k->key == SDLK_F) {
         app_set_search_focus(app, win, true);
         app->cursor = strlen(app->search);
@@ -3434,7 +3542,7 @@ static bool app_sync_display(SDL_Window *win, SDL_Renderer *ren, Model *m,
     return true;
 }
 
-int main(int argc, char **argv)
+int gitgraph_main(int argc, char **argv)
 {
     Options opt;
     memset(&opt, 0, sizeof opt);
@@ -3600,6 +3708,7 @@ int main(int argc, char **argv)
     app.win_w = dpi.width;
     app.win_h = dpi.height;
     app.font = font;
+    render_build(&m.sc, &m.data, &m.hist, &m.lay, NULL);
     prepare_graph_labels(&m.sc, font);
     app_resize(&m, &app);
     if (!app_prepare(&m, &app, &opt, prep_err, sizeof prep_err)) {
@@ -3666,14 +3775,24 @@ int main(int argc, char **argv)
             SDL_RenderPresent(ren);
         }
 
+        m.watch = gitwatch_open(m.data.repo_path);
+        Uint64 next_check = SDL_GetTicks() + 1000;
         while (running) {
             SDL_Event ev = {0};
-            if (app.update || app.copy_until || app.diff_process) {
-                /* Niente polling a riposo; durante la rete la GUI resta attiva. */
-                if (!SDL_WaitEventTimeout(&ev, 100))
-                    ev.type = 0;
-            } else if (!SDL_WaitEvent(&ev))
-                break;
+            bool busy = app.update || app.copy_until || app.diff_process;
+            bool received = SDL_WaitEventTimeout(&ev, busy ? 100 : 1000);
+            bool refreshed = false;
+            if (!app.update && !dragging && SDL_GetTicks() >= next_check) {
+                if (gitwatch_changed(m.watch, &m.data)) {
+                    if (app_reload(&m, &app))
+                        SDL_strlcpy(app.notice, "Grafo aggiornato", sizeof app.notice);
+                    refreshed = true;
+                }
+                next_check = SDL_GetTicks() + 1000;
+            }
+            if (!received && !busy && !refreshed)
+                continue;
+            if (!received) ev.type = 0;
             do {
                 switch (ev.type) {
                 case SDL_EVENT_WINDOW_FOCUS_LOST:
@@ -3823,11 +3942,14 @@ int main(int argc, char **argv)
     }
 
 cleanup:
+    gitdata_stop_fetch();
     gitdata_diff_close(app.diff_process);
     if (app.update)
         SDL_WaitThread(app.update, NULL);
     free(app.target_branch);
     free(app.target_remote);
+    free(app.history_path);
+    sb_free(&app.history_hashes);
     if (app.search_focus && win)
         SDL_StopTextInput(win);
     app.search_focus = false;

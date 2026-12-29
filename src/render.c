@@ -803,7 +803,28 @@ void render_build(Render *out, const GitData *data, const History *hist,
     build_labels(out, data, hist, lay, row_of, lane_of, flags);
     insert_branch_rows(out, base_rows);
     render_relayout_labels(out);
-    free(row_of);
+    out->dot_by_commit = row_of;
+    out->commit_count = n;
+    out->bounds = xcalloc(nlines + 1, sizeof(RenderBounds));
+    out->batches = xcalloc(nlines / RENDER_BATCH + 1, sizeof(RenderBounds));
+    for (size_t i = 0; i < nlines; ++i) {
+        const RenderLine *line = &out->lines[i];
+        RenderPt p = line->pts[0];
+        RenderBounds *b = &out->bounds[i], *group = &out->batches[i / RENDER_BATCH];
+        *b = (RenderBounds){p.x, p.y, p.x, p.y};
+        for (size_t k = 1; k < line->n; ++k) {
+            p = line->pts[k];
+            if (p.x < b->x0) b->x0 = p.x;
+            if (p.x > b->x1) b->x1 = p.x;
+            if (p.y < b->y0) b->y0 = p.y;
+            if (p.y > b->y1) b->y1 = p.y;
+        }
+        if (!(i % RENDER_BATCH)) *group = *b;
+        if (b->x0 < group->x0) group->x0 = b->x0;
+        if (b->x1 > group->x1) group->x1 = b->x1;
+        if (b->y0 < group->y0) group->y0 = b->y0;
+        if (b->y1 > group->y1) group->y1 = b->y1;
+    }
     free(lane_of);
     free(used);
 }
@@ -833,6 +854,9 @@ void render_free(Render *r)
     }
     free(r->dots);
     free(r->lines);
+    free(r->bounds);
+    free(r->batches);
+    free(r->dot_by_commit);
     free(r->anchors);
     free(r->blocks);
     memset(r, 0, sizeof *r);
@@ -844,6 +868,8 @@ bool render_has_commit(const Render *r, size_t commit)
 {
     if (!r)
         return false;
+    if (r->dot_by_commit)
+        return commit < r->commit_count && r->dot_by_commit[commit] != NO_IDX;
     for (size_t i = 0; i < r->dot_count; i++)
         if (r->dots[i].commit == commit)
             return true;

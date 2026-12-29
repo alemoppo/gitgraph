@@ -9,7 +9,8 @@ Basta l'eseguibile portatile e Git nel PATH. Non servono DLL aggiuntive.
 L'apertura e la consultazione sono in sola lettura. **Update** richiede
 esplicitamente a Git di contattare il remoto e aggiornare il branch corrente
 e i file di lavoro. **Go here** cambia il commit della copia di lavoro dopo
-conferma. I comandi usano processi `git` esterni, senza shell.
+conferma. **Repository > Local tags** permette di creare ed eliminare tag
+locali. I comandi usano processi `git` esterni, senza shell.
 
 ## Stato
 
@@ -41,7 +42,9 @@ conferma. I comandi usano processi `git` esterni, senza shell.
 ## Struttura
 
     src/util.h/.c      helper (allocazione, stringhe, esecuzione processi)
-    src/gitdata.h/.c   lettura di commit e riferimenti, fetch e pull espliciti
+    src/gitdata.h/.c   lettura, monitoraggio locale, fetch e fast-forward
+    src/repo_tools.*   modifiche locali, storia di un file e tag
+    src/gui_tools.*    dialoghi del menu Repository
     src/config.h/.c    configurazione: parser di graph.cfg (wildcard, validazione)
     src/history.h/.c   modello dei branch dedotto dalla storia
     src/layout.h/.c    disposizione del grafo (corsie, righe, archi; commit)
@@ -584,6 +587,43 @@ Git elimina allora le cartelle temporanee. Per scegliere esplicitamente
 WinMerge puoi usare `git config --global diff.guitool winmerge`.
 Se i contenuti coincidono, appare un messaggio nella barra di stato.
 
+**Repository** (`Ctrl+G`) apre i comandi sul repository corrente:
+
+- **Advanced search** combina autore, messaggio e intervallo di date.
+  Le date sono quelle del committer in UTC, estremi inclusi, nel formato
+  `YYYY-MM-DD`. Tutti i campi compilati devono corrispondere. Puoi usare gli
+  stessi filtri nella toolbar e con `--search`, ad esempio:
+
+      author:"Mario Rossi" message:fix since:2026-01-01 until:2026-03-31
+      date:2026-01-10 message:"correzione layout"
+
+  Il confronto ignora maiuscole e minuscole ASCII. La ricerca semplice
+  continua a riconoscere anche hash, branch e tag. `F3` e `Shift+F3`
+  scorrono i risultati visibili nel grafo.
+- **Uncommitted changes** mostra lo stato dell'indice e della copia di lavoro
+  nelle due colonne iniziali. Seleziona un file per vedere separatamente le
+  modifiche staged e quelle ancora da aggiungere. L'anteprima viene troncata
+  a 512 KiB. I file non tracciati sono elencati con `??`, senza anteprima;
+  quelli ignorati sono esclusi. Le rinomine appaiono come rimozione e aggiunta.
+  **Reload** rilegge lo stato. Un doppio clic apre la cronologia del file.
+- **File history** accetta un file selezionato con **Browse** o un percorso
+  relativo alla radice, anche per un file cancellato. Usa `git log --follow`
+  a partire da HEAD. I commit visibili compaiono nel pannello dei risultati:
+  selezionali con un clic o naviga con `F3` e `Shift+F3`.
+- **Local tags** elenca i tag e permette di raggiungere il commit associato.
+  Il nuovo tag punta al commit selezionato o, in assenza di selezione, a
+  HEAD. Controlla l'hash indicato in **Target**. Lascia vuota l'annotazione
+  per un tag leggero. La creazione non sovrascrive tag esistenti; la rimozione
+  richiede conferma e verifica che il tag non sia cambiato. Nessun push.
+- **Reload local graph** rilegge il repository senza contattare il remoto.
+
+**Aggiornamento automatico**: GitGraph controlla le notifiche locali di Windows
+circa una volta al secondo e rilegge il grafo quando cambiano HEAD, branch,
+tag o `graph.cfg`. Controlla anche la directory condivisa dei worktree.
+Un controllo periodico locale dei riferimenti recupera eventuali notifiche
+perse. Le modifiche sul server diventano visibili dopo un fetch, anche
+eseguito da un altro programma. Non vengono pianificati fetch automatici.
+
 **Refresh** (`F5`) esegue `git fetch` in background e rilegge il grafo.
 Aggiorna i riferimenti remoti senza eseguire il pull o modificare i file
 di lavoro. Il titolo mostra il
@@ -597,12 +637,14 @@ di stato per due secondi.
 il cursore; Backspace e Canc eliminano il carattere precedente o successivo
 oppure la selezione. Invio cerca, Esc torna al grafo.
 
-**Update** esegue `git fetch` e, se riesce, `git pull --no-rebase
---ff-only --no-autostash` in background, poi rilegge il grafo anche in caso
-di errore. Usa il remoto e il branch di tracking configurati in Git. Se le
-storie divergono, Git rifiuta il pull senza creare un merge. La barra di
+**Update** esegue un solo `git fetch` e, se riesce, `git merge --ff-only
+--no-autostash --no-overwrite-ignore @{upstream}` in background, poi rilegge
+il grafo anche in caso di errore. Richiede un branch con upstream configurato.
+Git rifiuta l'avanzamento se le storie divergono o se sovrascriverebbe
+file ignorati. La barra di
 stato mostra l'esito. Durante l'operazione le richieste di Refresh e Update
-sono ignorate; il cambio repository e la chiusura attendono la fine di Git.
+sono ignorate. La chiusura interrompe un fetch in corso e lascia terminare
+un cambio branch o un fast-forward gia' avviato.
 
 Il repository non deve contenere ne' l'eseguibile ne' le DLL.
 Avviando `gitgraph.exe` senza argomenti la GUI cerca `.git` nella cartella

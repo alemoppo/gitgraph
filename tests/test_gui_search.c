@@ -334,6 +334,19 @@ int main(void)
     CHECK(gui_search_row_hit(100.0f, 100.0f, 33.0f, 0) == -1,
           "lista hit: lista vuota accettata");
 
+    GuiQuery filters;
+    GitCommit c = {.author = "Test User", .message = "Fix issue #1", .date = 86400};
+    CHECK(gui_query_parse("author:\"test user\" message:fix date:1970-01-02", &filters) &&
+          gui_query_matches(&filters, &c), "ricerca combinata");
+    CHECK(gui_query_parse("since:1970-01-01 until:1970-01-01", &filters) &&
+          !gui_query_matches(&filters, &c), "esclusione giorno successivo");
+    c.date--;
+    CHECK(gui_query_matches(&filters, &c), "estremo incluso");
+    CHECK(gui_query_parse("message:user", &filters) && !gui_query_matches(&filters, &c),
+          "autore e messaggio distinti");
+    CHECK(!gui_query_parse("date:2025-02-29", &filters) &&
+          !gui_query_parse("since:2024-01-01 until:2023-12-31", &filters) &&
+          !gui_query_parse("author:\"test", &filters), "filtri non validi");
     strmap_free(map);
     if (g_fail > 0) {
         fprintf(stderr, "gui_search: %d controlli falliti\n", g_fail);

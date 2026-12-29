@@ -19,6 +19,12 @@
 
 #define GG_ERR_MAX 1024
 
+static volatile LONG closing;
+void gitdata_stop_fetch(void)
+{
+    InterlockedExchange(&closing, 1);
+}
+
 /* ---------- esecuzione di processi ---------- */
 
 /* Accoda un argomento alla command line, applicando le regole di quoting
@@ -127,6 +133,7 @@ typedef struct {
     HANDLE pipe;
     StrBuf *out;
     bool failed;
+    size_t limit;
 } PipeReader;
 
 static DWORD WINAPI pipe_reader(LPVOID param)
@@ -143,7 +150,10 @@ static DWORD WINAPI pipe_reader(LPVOID param)
         }
         if (got == 0)
             break; /* scrittore chiuso: EOF */
-        sb_appendn(r->out, tmp, got);
+        if (r->out->len < r->limit) {
+            size_t left = r->limit - r->out->len;
+            sb_appendn(r->out, tmp, got < left ? got : left);
+        }
     }
     return 0;
 }
@@ -356,6 +366,12 @@ not_found:
 bool gitdata_capture(const char *const *argv, StrBuf *out, StrBuf *errout,
                      int *exit_code, char *err, size_t err_size)
 {
+    return gitdata_capture_preview(argv, out, errout, exit_code, err, err_size, SIZE_MAX);
+}
+
+bool gitdata_capture_preview(const char *const *argv, StrBuf *out, StrBuf *errout,
+                             int *exit_code, char *err, size_t err_size, size_t limit)
+{
     if (exit_code)
         *exit_code = -1;
 
@@ -438,8 +454,19 @@ bool gitdata_capture(const char *const *argv, StrBuf *out, StrBuf *errout,
 
     PROCESS_INFORMATION pi = {0};
     /* lpApplicationName esplicito: niente ricerca nella directory corrente */
-    BOOL ok = CreateProcessW(wapp, wcmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    bool fetch = is_git && argv[1] && !strcmp(argv[1], "-C") &&
+                 argv[2] && argv[3] && !strcmp(argv[3], "fetch");
+    HANDLE job = fetch ? CreateJobObjectW(NULL, NULL) : NULL;
+    BOOL ok = (!fetch || job) && CreateProcessW(wapp, wcmd, NULL, NULL, TRUE,
+              CREATE_NO_WINDOW | (fetch ? CREATE_SUSPENDED : 0), NULL, NULL, &si, &pi);
     DWORD spawn_err = ok ? 0 : GetLastError();
+    if (ok && job && (!AssignProcessToJobObject(job, pi.hProcess) ||
+                      ResumeThread(pi.hThread) == (DWORD)-1)) {
+        spawn_err = GetLastError();
+        TerminateProcess(pi.hProcess, 1);
+        reap_child(&pi);
+        ok = FALSE;
+    }
     free(wapp);
     free(wcmd);
     CloseHandle(out_w);
@@ -447,6 +474,7 @@ bool gitdata_capture(const char *const *argv, StrBuf *out, StrBuf *errout,
     close_if(nul_in);
 
     if (!ok) {
+        close_if(job);
         close_if(out_r);
         close_if(err_r);
         if (spawn_err == ERROR_FILE_NOT_FOUND || spawn_err == ERROR_PATH_NOT_FOUND)
@@ -460,8 +488,8 @@ bool gitdata_capture(const char *const *argv, StrBuf *out, StrBuf *errout,
 
     /* Un thread per pipe: nessuna attesa reciproca, quindi nessun blocco
      * quando una delle due pipe si riempie. */
-    PipeReader ro = { out_r, out, false };
-    PipeReader re = { err_r, errout, false };
+    PipeReader ro = { out_r, out, false, limit };
+    PipeReader re = { err_r, errout, false, SIZE_MAX };
     HANDLE to = start_reader(&ro);
     HANDLE te = start_reader(&re);
 
@@ -473,7 +501,11 @@ bool gitdata_capture(const char *const *argv, StrBuf *out, StrBuf *errout,
          * e l'errore viene segnalato: meglio un errore esplicito che un
          * output troncato usato come se fosse completo. */
         DWORD thread_err = GetLastError();
-        TerminateProcess(pi.hProcess, 1);
+        if (job)
+            TerminateJobObject(job, 1);
+        else
+            TerminateProcess(pi.hProcess, 1);
+        close_if(job);
         WaitForSingleObject(pi.hProcess, INFINITE);
         if (to)
             WaitForSingleObject(to, INFINITE); /* il figlio e' morto: arriva a EOF */
@@ -497,6 +529,16 @@ bool gitdata_capture(const char *const *argv, StrBuf *out, StrBuf *errout,
 
     HANDLE both[2] = { to, te };
     bool wait_ok = true;
+    if (job) {
+        HANDLE all[] = {to, te, pi.hProcess};
+        while (WaitForMultipleObjects(3, all, TRUE, 100) == WAIT_TIMEOUT) {
+            if (InterlockedCompareExchange(&closing, 0, 0)) {
+                TerminateJobObject(job, 1);
+                break;
+            }
+        }
+        CloseHandle(job);
+    }
     if (WaitForMultipleObjects(2, both, TRUE, INFINITE) == WAIT_FAILED) {
         /* i thread vanno comunque raccolti prima di chiudere le pipe: attesa
          * individuale e segnalazione del fallimento */
@@ -559,13 +601,17 @@ static void first_line(const char *s, char *dst, size_t dst_size)
 bool gitdata_update(const char *repo, bool with_pull, char *err, size_t err_size)
 {
     const char *fetch[] = { "-C", repo, "fetch", "--quiet", NULL };
-    const char *pull[] = { "-C", repo, "pull", "--quiet", "--no-rebase",
-                           "--ff-only", "--no-autostash", NULL };
+    const char *pull[] = { "-C", repo, "merge", "--quiet", "--ff-only",
+                           "--no-autostash", "--no-overwrite-ignore", "@{upstream}", NULL };
     StrBuf so, se;
     sb_init(&so);
     sb_init(&se);
     bool ok = true;
     for (int step = 0; step < (with_pull ? 2 : 1); ++step) {
+        if (InterlockedCompareExchange(&closing, 0, 0)) {
+            ok = false;
+            break;
+        }
         int code;
         char detail[1024] = "";
         sb_clear(&so);
@@ -578,7 +624,7 @@ bool gitdata_update(const char *repo, bool with_pull, char *err, size_t err_size
                 const char *fatal = msg ? strstr(msg, "\nfatal: ") : NULL;
                 first_line(fatal ? fatal + 1 : msg, detail, sizeof detail);
             }
-            set_err(err, err_size, "%s: %s", step ? "Pull" : "Fetch", detail);
+            set_err(err, err_size, "%s: %s", step ? "Update" : "Fetch", detail);
             ok = false;
             break;
         }
@@ -622,9 +668,9 @@ bool gitdata_go_here(const char *repo, const char *hash, const char *branch,
                             "--untracked-files=no", "--ignore-submodules=none", NULL};
     StrBuf upstream;
     sb_init(&upstream);
-    if (remote) {
-        sb_append(&upstream, "refs/remotes/");
-        sb_append(&upstream, remote);
+    if (branch) {
+        sb_append(&upstream, remote ? "refs/remotes/" : "refs/heads/");
+        sb_append(&upstream, remote ? remote : branch);
     }
     const char *go[13] = {"-C", repo, "switch", "--no-overwrite-ignore",
                           "--no-recurse-submodules", "--no-guess"};
@@ -642,11 +688,15 @@ bool gitdata_go_here(const char *repo, const char *hash, const char *branch,
     sb_init(&out);
     sb_init(&errors);
     bool ok = false;
-    for (int step = 0; step < 2; step++) {
+    const char *verify[] = {"-C", repo, "rev-parse", "--verify", upstream.data, NULL};
+    for (int step = 0; step < 3; step++) {
+        if (step == 1 && !branch)
+            continue;
         int code;
         sb_clear(&out);
         sb_clear(&errors);
-        if (!run_git(step ? go : status, &out, &errors, &code, err, err_size))
+        if (!run_git(step == 0 ? status : step == 1 ? verify : go,
+                     &out, &errors, &code, err, err_size))
             break;
         if (code != 0) {
             char detail[220];
@@ -658,7 +708,14 @@ bool gitdata_go_here(const char *repo, const char *hash, const char *branch,
             set_err(err, err_size, "Go here: modifiche locali presenti. Esegui commit o stash prima di cambiare commit.");
             break;
         }
-        ok = step == 1;
+        if (step == 1) {
+            strip_trailing_newlines(out.data);
+            if (strcmp(out.data, hash)) {
+                set_err(err, err_size, "Go here: branch cambiato. Aggiorna il grafo e riprova.");
+                break;
+            }
+        }
+        ok = step == 2;
     }
     sb_free(&upstream);
     sb_free(&out);
@@ -949,6 +1006,8 @@ static bool parse_refs(const StrBuf *raw, GitData *d, char *err, size_t err_size
         r->name = xstrndup(short_name, short_len);
         r->full_name = xstrndup(refname, refname_len);
         r->target = xstrndup(target, target_len);
+        if (kind == REF_TAG)
+            r->tag_object = xstrndup(objname, objname_len);
         r->kind = kind;
         r->is_head = false;
     }
@@ -1035,6 +1094,7 @@ static void free_partial(GitData *d)
         free(d->refs[i].name);
         free(d->refs[i].full_name);
         free(d->refs[i].target);
+        free(d->refs[i].tag_object);
     }
     free(d->refs);
     free(d->head_branch);
@@ -1044,7 +1104,7 @@ static void free_partial(GitData *d)
     memset(d, 0, sizeof *d);
 }
 
-bool gitdata_load(GitData *out, const char *path, char *err, size_t err_size)
+static bool load_data(GitData *out, const char *path, bool refs_only, char *err, size_t err_size)
 {
     memset(out, 0, sizeof *out);
     char errbuf[GG_ERR_MAX] = {0};
@@ -1063,7 +1123,7 @@ bool gitdata_load(GitData *out, const char *path, char *err, size_t err_size)
     int code = 0;
 
     /* 1. validazione: il percorso e' un repository git? */
-    {
+    if (!refs_only) {
         const char *args[] = {"-C", repo, "rev-parse", "--git-dir", NULL};
         sb_clear(&so);
         sb_clear(&se);
@@ -1138,7 +1198,7 @@ bool gitdata_load(GitData *out, const char *path, char *err, size_t err_size)
 
     /* 5. commit: git log --branches --tags --remotes HEAD (senza --all,
      *    che includerebbe refs/stash), ordinati topologicamente. */
-    {
+    if (!refs_only) {
         const char *args[16];
         size_t n = 0;
         args[n++] = "--no-optional-locks";
@@ -1155,6 +1215,7 @@ bool gitdata_load(GitData *out, const char *path, char *err, size_t err_size)
         args[n++] = "--topo-order";
         args[n++] = "-z";
         args[n++] = "--pretty=format:%H%x00%P%x00%an%x00%ct%x00%B";
+        args[n++] = "--";
         args[n] = NULL;
 
         sb_clear(&so);
@@ -1195,9 +1256,121 @@ fail:
     return false;
 }
 
+bool gitdata_load(GitData *out, const char *path, char *err, size_t err_size)
+{
+    return load_data(out, path, false, err, err_size);
+}
+
 void gitdata_free(GitData *d)
 {
     free_partial(d);
+}
+
+/* Le notifiche di Windows includono anche index e file di lock. Prima
+ * di ricostruire il grafo confrontiamo soltanto HEAD e i riferimenti. */
+struct GitWatch {
+    HANDLE dirs[2];
+    wchar_t *config;
+    FILETIME stamp;
+    ULONGLONG next_check;
+};
+
+static FILETIME config_stamp(const wchar_t *path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA attr;
+    FILETIME missing = {0};
+    return path && GetFileAttributesExW(path, GetFileExInfoStandard, &attr)
+         ? attr.ftLastWriteTime : missing;
+}
+
+GitWatch *gitwatch_open(const char *repo)
+{
+    GitWatch *w = xcalloc(1, sizeof *w);
+    StrBuf out, errors;
+    sb_init(&out);
+    sb_init(&errors);
+    sb_appendf(&out, "%s/graph.cfg", repo);
+    w->config = utf8_to_wide(out.data);
+    w->stamp = config_stamp(w->config);
+    sb_clear(&out);
+    const char *args[] = {"-C", repo, "rev-parse", "--path-format=absolute",
+                          "--git-dir", "--git-common-dir", NULL};
+    int code;
+    char err[128];
+    if (run_git(args, &out, &errors, &code, err, sizeof err) && !code) {
+        char *dir = out.data;
+        for (int i = 0; i < 2 && dir && *dir; ++i) {
+            char *end = strchr(dir, '\n');
+            if (end) *end++ = '\0';
+            strip_trailing_newlines(dir);
+            if (i && !strcmp(out.data, dir)) break;
+            wchar_t *path = utf8_to_wide(dir);
+            if (path) {
+                w->dirs[i] = FindFirstChangeNotificationW(path, TRUE,
+                    FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+                    FILE_NOTIFY_CHANGE_LAST_WRITE);
+                free(path);
+            }
+            dir = end;
+        }
+    }
+    sb_free(&out);
+    sb_free(&errors);
+    return w;
+}
+
+static bool same_string(const char *a, const char *b)
+{
+    return a && b ? !strcmp(a,b) : a == b;
+}
+
+bool gitwatch_changed(GitWatch *w, const GitData *loaded)
+{
+    if (!w) return false;
+    ULONGLONG now = GetTickCount64();
+    bool check = now >= w->next_check;
+    for (int i = 0; i < 2; ++i) {
+        HANDLE h = w->dirs[i];
+        if (!h || h == INVALID_HANDLE_VALUE || WaitForSingleObject(h, 0) != WAIT_OBJECT_0)
+            continue;
+        check = true;
+        if (!FindNextChangeNotification(h)) {
+            FindCloseChangeNotification(h);
+            w->dirs[i] = NULL;
+        }
+    }
+    FILETIME stamp = config_stamp(w->config);
+    if (CompareFileTime(&stamp, &w->stamp)) return true;
+    if (!check) return false;
+    /* Recupero anche notifiche perse, filesystem senza supporto o clone
+     * cambiato fra il caricamento iniziale e l'apertura degli handle. */
+    w->next_check = now + (w->dirs[0] && w->dirs[0] != INVALID_HANDLE_VALUE ? 60000 : 5000);
+    GitData current;
+    char err[256];
+    if (!load_data(&current, loaded->repo_path, true, err, sizeof err)) {
+        w->next_check = now + 5000;
+        return false;
+    }
+    bool changed = !same_string(current.head_hash, loaded->head_hash) ||
+                   !same_string(current.head_branch, loaded->head_branch) ||
+                   current.ref_count != loaded->ref_count;
+    for (size_t i = 0; !changed && i < current.ref_count; ++i) {
+        const GitRef *a = &current.refs[i], *b = &loaded->refs[i];
+        changed = strcmp(a->full_name, b->full_name) || strcmp(a->target, b->target) ||
+                  !same_string(a->tag_object, b->tag_object);
+    }
+    gitdata_free(&current);
+    return changed;
+}
+
+void gitwatch_close(GitWatch *w)
+{
+    if (!w) return;
+    for (int i = 0; i < 2; ++i)
+        if (w->dirs[i] && w->dirs[i] != INVALID_HANDLE_VALUE)
+            FindCloseChangeNotification(w->dirs[i]);
+    free(w->config);
+    free(w);
 }
 
 #else /* !_WIN32 */

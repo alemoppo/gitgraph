@@ -13,6 +13,9 @@
 
 #include "util.h"
 
+/* La GUI lo segnala solo in chiusura: interrompe il fetch, mai merge/switch. */
+void gitdata_stop_fetch(void);
+
 typedef struct {
     char *hash;      /* hash completo, es. 40 esadecimali */
     char **parents;  /* hash completi dei genitori, nell'ordine di git */
@@ -74,6 +77,7 @@ typedef struct {
     char *target;      /* hash completo del commit puntato (tag dereferenziati) */
     RefKind kind;
     bool is_head;      /* HEAD puntata qui (branch corrente) */
+    char *tag_object;  /* oggetto originale per la cancellazione condizionale */
 } GitRef;
 
 typedef struct {
@@ -87,12 +91,17 @@ typedef struct {
     StrMap *by_hash;      /* hash -> indice commit, interno */
 } GitData;
 
+typedef struct GitWatch GitWatch;
+GitWatch *gitwatch_open(const char *repo);
+bool gitwatch_changed(GitWatch *watch, const GitData *loaded);
+void gitwatch_close(GitWatch *watch);
+
 /* Carica commit e riferimenti del repository in `path` (NULL = directory
  * corrente). In caso di errore ritorna false e scrive in err (se non NULL)
  * un messaggio leggibile. Su successo va liberato con gitdata_free(). */
 bool gitdata_load(GitData *out, const char *path, char *err, size_t err_size);
 
-/* Fetch esplicito, seguito solo su richiesta da pull fast-forward. */
+/* Fetch esplicito, seguito solo su richiesta da merge fast-forward. */
 bool gitdata_update(const char *repo, bool with_pull, char *err, size_t err_size);
 
 /* Senza branch: detached HEAD. Con branch: switch locale, oppure creazione
@@ -127,6 +136,9 @@ void gitdata_build_cmdline(const char *const *argv, char *out, size_t out_size);
  * errore: finisce in exit_code e il valore restituito resta true. */
 bool gitdata_capture(const char *const *argv, StrBuf *out, StrBuf *errout,
                      int *exit_code, char *err, size_t err_size);
+/* Per le anteprime: drena la pipe ma conserva solo i primi limit byte. */
+bool gitdata_capture_preview(const char *const *argv, StrBuf *out, StrBuf *errout,
+                             int *exit_code, char *err, size_t err_size, size_t limit);
 
 /* Aggancio per i test: se non NULL sostituisce la creazione del thread di
  * lettura delle pipe (l'argomento e' un puntatore opaco interno, il valore

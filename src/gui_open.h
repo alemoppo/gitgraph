@@ -12,6 +12,9 @@
 #include <stddef.h>
 
 struct SDL_Window;
+/* Conversioni per i controlli Win32, risultato da liberare con free(). */
+wchar_t *gui_utf8_to_wide(const char *s);
+char *gui_wide_to_utf8(const wchar_t *w);
 typedef enum { GUI_CANCEL, GUI_COPY, GUI_DIFF, GUI_GO_HERE } GuiAction;
 GuiAction gui_node_menu(struct SDL_Window *win, bool can_diff,
                         const char *const *names, size_t count, size_t *selected);
