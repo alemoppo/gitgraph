@@ -119,8 +119,8 @@ static void print_help(void)
            "  percorso-repo  default: directory corrente\n");
 }
 
-/* Tabella dei commit: riga (posizione topologica), corsia del proprietario e
- * proprietario; i commit senza proprietario stanno nella corsia anonima. */
+/* Tabella dei commit: posizione topologica, corsia e proprietario, oppure
+ * indicazione del tratto condiviso o della catena anonima. */
 static void print_commit_layout(const GitData *data, const History *hist,
                                 const Layout *lay)
 {
@@ -150,6 +150,9 @@ static void print_commit_layout(const GitData *data, const History *hist,
         printf("  %s -> %s  %s\n", a, b, cedge_kind_name(ce->kind));
     }
     printf("\nlayout: %zu commit, %zu corsie", lay->commit_count, lay->lanes);
+    if (lay->shared_lane_count)
+        printf(" (corsie condivise: %zu..%zu)", lay->shared_lane,
+               lay->shared_lane + lay->shared_lane_count - 1);
     if (lay->anon_lane != (size_t)-1)
         printf(" (corsie anonime: %zu..%zu)", lay->anon_lane,
                lay->anon_lane + lay->anon_lane_count - 1);
@@ -475,6 +478,9 @@ int main(int argc, char **argv)
             printf("  %-20s corsie %zu..%zu  (commit senza proprietario)\n",
                    "(blocco anonimo)", lay.anon_lane,
                    lay.anon_lane + lay.anon_lane_count - 1);
+        if (lay.shared_lane_count)
+            printf("  %-20s corsie %zu..%zu\n", "(tratti condivisi)", lay.shared_lane,
+                   lay.shared_lane + lay.shared_lane_count - 1);
         printf("\nARCHI (figlio -> padre; tratteggiato = padre suggerito)\n");
         for (size_t e = 0; e < lay.edge_count; e++) {
             printf("  %-20s -> %-20s %s\n",

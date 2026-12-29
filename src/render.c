@@ -746,7 +746,8 @@ void render_build(Render *out, const GitData *data, const History *hist,
         d->row = row_of[ci];
         d->commit = ci;
         d->head = (ci == head_ci);
-        d->anon = (cell->owner == NO_IDX);
+        d->shared = hist && hist->shared && hist->shared[ci];
+        d->anon = (cell->owner == NO_IDX && !d->shared);
         d->merge_target = false;
     }
 

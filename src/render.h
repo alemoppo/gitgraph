@@ -112,7 +112,8 @@ typedef struct {
     size_t row;    /* riga di scena, dopo l'inserimento delle righe branch */
     size_t commit; /* indice del commit nel log */
     bool head;     /* commit puntato da HEAD */
-    bool anon;     /* nessun branch lo reclama */
+    bool anon;     /* catena senza un riferimento attivo */
+    bool shared;   /* tratto comune a piu' rami senza proprietario certo */
     bool merge_target; /* destinazione di un arco di merge: evidenziata */
 } RenderDot;
 

@@ -260,6 +260,9 @@ static void gg_check_layout(const Layout *l, const History *h, const char *etich
         CHECK(l->lanes == 0 || nd->lane < l->lanes,
               "%s: '%s' corsia %zu fuori da %zu", etichetta, b->name, nd->lane,
               l->lanes);
+        CHECK(!l->shared_lane_count || nd->lane < l->shared_lane ||
+                  nd->lane >= l->shared_lane + l->shared_lane_count,
+              "%s: '%s' in una corsia condivisa", etichetta, b->name);
         /* un'etichetta remota condivide la corsia del locale che etichetta */
         if (nd->label_of != (size_t)-1) {
             CHECK(nd->label_of < bc, "%s: '%s' etichetta del branch %zu inesistente",
@@ -392,7 +395,13 @@ static void gg_check_layout(const Layout *l, const History *h, const char *etich
             CHECK(cell->owner == h->commit_owner[ci],
                   "%s: commit %zu proprietario %zu, atteso %zu", etichetta, ci,
                   cell->owner, h->commit_owner[ci]);
-        if (cell->owner == (size_t)-1) {
+        if (h->shared && h->shared[ci]) {
+            CHECK(cell->owner == (size_t)-1 && l->shared_lane != (size_t)-1 &&
+                      cell->lane >= l->shared_lane &&
+                      cell->lane < l->shared_lane + l->shared_lane_count,
+                  "%s: commit %zu condiviso assegnato a un ramo o al blocco sbagliato",
+                  etichetta, ci);
+        } else if (cell->owner == (size_t)-1) {
             CHECK(l->anon_lane != (size_t)-1 &&
                       cell->lane >= l->anon_lane &&
                       cell->lane < l->anon_lane + l->anon_lane_count,
@@ -420,7 +429,8 @@ static void gg_check_layout(const Layout *l, const History *h, const char *etich
             if (p != (size_t)-1 && p < d->commit_count) {
                 bool stessa = cell->owner != (size_t)-1 &&
                               l->commits[p].owner == cell->owner;
-                if (cell->owner == (size_t)-1 && l->commits[p].owner == (size_t)-1)
+                if (cell->owner == (size_t)-1 && l->commits[p].owner == (size_t)-1 &&
+                    (!h->shared || (!h->shared[ci] && !h->shared[p])))
                     stessa = true;
                 if (stessa)
                     CHECK(l->commits[p].lane == cell->lane,

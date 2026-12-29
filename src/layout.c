@@ -224,46 +224,47 @@ static size_t uf_find(size_t *uf, size_t x)
     return x;
 }
 
-/* Proprietario del commit: senza rami (owners == NULL) ogni commit e' senza
- * proprietario, quindi tutte le catene sono anonime. */
-static size_t anon_owner(const size_t *owners, size_t ci)
+/* Due gruppi distinti: catene senza riferimento e tratti contesi fra
+ * branch esistenti. Nessuno dei due deve ereditare un blocco branch. */
+static bool in_group(const History *h, size_t ci, bool shared)
 {
-    return owners ? owners[ci] : NO_IDX;
+    return (!h->commit_owner || h->commit_owner[ci] == NO_IDX) &&
+           (h->shared && h->shared[ci]) == shared;
 }
 
-/* Raggruppa i commit senza proprietario in catene (componenti connesse dai
- * primi genitori) e assegna le corsie del blocco anonimo con colorazione di
- * intervalli, in ordine di riga. Riempie lane_of[ci] con la corsia relativa al
- * blocco (indice 0..n-1) per i commit anonimi, NO_IDX per gli altri, e ritorna
- * il numero di corsie usate. `owners` puo' essere NULL (nessun ramo): in quel
- * caso ogni commit e' anonimo.
- *
- * Complessita': O(commit + catene * corsie). Le catene anonime sono rare (un
- * ramo cancellato dopo il merge) e le corsie del blocco restano poche, quindi
- * la ricerca lineare della prima corsia libera e' adeguata. */
-static size_t anon_chain_lanes(const GitData *d, size_t cc, const size_t *owners,
-                               size_t *lane_of)
+/* Riusa le corsie fra catene disgiunte dello stesso gruppo. Scrive la
+ * corsia assoluta solo sulle celle appartenenti al gruppo richiesto. */
+static size_t chain_lanes(const History *h, bool shared, size_t base, LayoutCommit *cells)
 {
-    for (size_t ci = 0; ci < cc; ci++)
-        lane_of[ci] = NO_IDX;
-    if (!d || cc == 0)
+    const GitData *d = h->data;
+    if (!d || !d->commit_count || (shared && !h->shared))
         return 0;
+    size_t cc = d->commit_count;
     bool any = false;
     for (size_t ci = 0; ci < cc && !any; ci++)
-        if (anon_owner(owners, ci) == NO_IDX)
+        if (in_group(h, ci, shared))
             any = true;
     if (!any)
         return 0;
 
-    /* unione dei commit anonimi consecutivi nel primo genitore */
+    /* Un bivio fra due tratti condivisi deve restare visibile anche se
+     * entrambi confluiscono in un terzo tratto condiviso. */
+    size_t *children = shared ? xcalloc(cc, sizeof *children) : NULL;
+    if (shared) {
+        for (size_t ci = 0; ci < cc; ++ci) {
+            const GitCommit *c = &d->commits[ci];
+            if (h->shared[ci] && c->parent_count && c->parent_idx[0] < cc)
+                children[c->parent_idx[0]]++;
+        }
+    }
     size_t *uf = xmalloc(cc * sizeof(size_t));
     for (size_t ci = 0; ci < cc; ci++)
         uf[ci] = ci;
     for (size_t ci = 0; ci < cc; ci++) {
-        if (anon_owner(owners, ci) != NO_IDX || d->commits[ci].parent_count == 0)
+        if (!in_group(h, ci, shared) || d->commits[ci].parent_count == 0)
             continue;
         size_t p = d->commits[ci].parent_idx[0];
-        if (p == NO_IDX || p >= cc || anon_owner(owners, p) != NO_IDX)
+        if (p >= cc || !in_group(h, p, shared) || (shared && children[p] > 1))
             continue;
         size_t a = uf_find(uf, ci);
         size_t b = uf_find(uf, p);
@@ -271,6 +272,7 @@ static size_t anon_chain_lanes(const GitData *d, size_t cc, const size_t *owners
             uf[a] = b;
     }
 
+    free(children);
     /* intervalli: il primo commit incontrato in ordine crescente e' il piu'
      * recente (indice minimo); la fine e' la riga del genitore del piu' vecchio
      * (o la riga stessa se il genitore non c'e' o e' fuori dal log) */
@@ -280,7 +282,7 @@ static size_t anon_chain_lanes(const GitData *d, size_t cc, const size_t *owners
         slot[ci] = NO_IDX;
     size_t nch = 0;
     for (size_t ci = 0; ci < cc; ci++) {
-        if (anon_owner(owners, ci) != NO_IDX)
+        if (!in_group(h, ci, shared))
             continue;
         size_t r = uf_find(uf, ci);
         if (slot[r] == NO_IDX) {
@@ -300,11 +302,23 @@ static size_t anon_chain_lanes(const GitData *d, size_t cc, const size_t *owners
             ch[slot[r]].end = e;
     }
 
+    /* Il segmento verticale occupa la corsia del genitore. Se il merge
+     * e' esterno al gruppo, la sua riga puo' essere anche la base della
+     * catena successiva: i due archi si incontrano solo al gomito. */
+    for (size_t ci = 0; ci < cc; ++ci) {
+        const GitCommit *c = &d->commits[ci];
+        for (size_t k = 1; k < c->parent_count; ++k) {
+            size_t p = c->parent_idx[k];
+            if (p < cc && in_group(h, p, shared))
+                include_row(&ch[slot[uf_find(uf, p)]],
+                            in_group(h, ci, shared) ? ci : ci + 1);
+        }
+    }
     size_t used = pack_spans(ch, nch);
     for (size_t ci = 0; ci < cc; ci++) {
-        if (anon_owner(owners, ci) != NO_IDX)
+        if (!in_group(h, ci, shared))
             continue;
-        lane_of[ci] = ch[slot[uf_find(uf, ci)]].lane;
+        cells[ci].lane = base + ch[slot[uf_find(uf, ci)]].lane;
     }
 
     free(uf);
@@ -322,6 +336,7 @@ void layout_build_mode(Layout *out, const History *h, bool reuse_named)
 {
     memset(out, 0, sizeof *out);
     out->anon_lane = NO_IDX;
+    out->shared_lane = NO_IDX;
     out->anon_lane_count = 0;
     size_t n = h->branch_count;
     out->rows = h->data ? h->data->commit_count : 0;
@@ -472,11 +487,7 @@ void layout_build_mode(Layout *out, const History *h, bool reuse_named)
         qsort(child_items + child_start[f], child_start[f + 1] - child_start[f],
               sizeof(size_t), cmp_sibling);
 
-    /* --- catene anonime e corsie: tronchi, blocco anonimo, rami con nome -- */
-    size_t *anon_lane_of = xmalloc((cc ? cc : 1) * sizeof(size_t));
-    size_t anon_count =
-        anon_chain_lanes(h->data, cc, owners, anon_lane_of);
-
+    /* --- corsie: tronchi, catene anonime, tratti condivisi, rami con nome -- */
     size_t next = 0;
     for (size_t k = 0; k < root_count; k++) {
         Fam *r = &fams[roots[k]];
@@ -485,11 +496,18 @@ void layout_build_mode(Layout *out, const History *h, bool reuse_named)
             r->assigned = true;
         }
     }
-    if (anon_count > 0) {
-        out->anon_lane = next; /* il blocco anonimo sta subito dopo i tronchi */
-        out->anon_lane_count = anon_count;
+    out->commit_count = cc;
+    out->commits = xcalloc(cc ? cc : 1, sizeof(LayoutCommit));
+    out->anon_lane_count = chain_lanes(h, false, next, out->commits);
+    if (out->anon_lane_count) {
+        out->anon_lane = next;
+        next += out->anon_lane_count;
     }
-    next += anon_count;
+    out->shared_lane_count = chain_lanes(h, true, next, out->commits);
+    if (out->shared_lane_count) {
+        out->shared_lane = next;
+        next += out->shared_lane_count;
+    }
     size_t first_named = next;
     size_t *stack = xmalloc(fam_count * sizeof(size_t));
     size_t sp = 0;
@@ -552,8 +570,6 @@ void layout_build_mode(Layout *out, const History *h, bool reuse_named)
     out->edge_count = e;
 
     /* --- commit: riga, corsia, proprietario ------------------------------- */
-    out->commit_count = cc;
-    out->commits = xcalloc(cc ? cc : 1, sizeof(LayoutCommit));
     for (size_t ci = 0; ci < cc; ci++) {
         LayoutCommit *cell = &out->commits[ci];
         size_t owner = owners ? owners[ci] : NO_IDX;
@@ -563,10 +579,7 @@ void layout_build_mode(Layout *out, const History *h, bool reuse_named)
             cell->owner = owner;
             cell->lane = fams[fam_of[owner]].lane;
         } else {
-            cell->owner = NO_IDX;
-            cell->lane = (anon_lane_of[ci] != NO_IDX)
-                             ? out->anon_lane + anon_lane_of[ci]
-                             : out->anon_lane;
+            cell->owner = NO_IDX; /* corsia gia' assegnata da chain_lanes */
         }
     }
 
@@ -617,7 +630,6 @@ void layout_build_mode(Layout *out, const History *h, bool reuse_named)
     free(child_start);
     free(child_items);
     free(stack);
-    free(anon_lane_of);
 }
 
 void layout_free(Layout *l)

@@ -2731,6 +2731,8 @@ static void draw_commit_card(SDL_Renderer *ren, TTF_Font *font, App *app,
         style = (LabelStyle){ 6, 252, 224, 222, 162, 74, 73, 110, 31, 37, 1, true };
     else if (dot->merge_target)
         style = (LabelStyle){ 7, 214, 226, 250, 76, 112, 176, 30, 54, 110, 1, true };
+    else if (dot->shared)
+        style = (LabelStyle){ 9, 237, 230, 250, 137, 112, 178, 70, 47, 105, 1, true };
     else if (dot->anon)
         style = (LabelStyle){ 8, 241, 242, 245, 176, 182, 192, 111, 120, 134, 1, true };
 

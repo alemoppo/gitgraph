@@ -1130,7 +1130,8 @@ static void check_scene(const char *repo, const char *tag)
         if (d->lane != cell->lane || d->row != want_row ||
             d->commit != ci ||
             !pt_eq(d->p, (double)cell->lane, (double)want_row) ||
-            d->anon != (cell->owner == NO_IDX)) {
+            d->shared != (hist.shared && hist.shared[ci]) ||
+            d->anon != (cell->owner == NO_IDX && !d->shared)) {
             CHECK(false, "%s: punto %zu non coerente con la cella", tag, ci);
             break;
         }
@@ -1365,11 +1366,12 @@ static void test_real_labels(const char *repo)
 
     size_t a_ci = find_message_commit(&data, "A:");
     size_t f1_ci = find_message_commit(&data, "F1:");
-    size_t b1_ci = find_message_commit(&data, "B1:");
+    size_t b3_ci = find_message_commit(&data, "B3:");
+    size_t c1_ci = find_message_commit(&data, "C1:");
     size_t fx1_ci = find_message_commit(&data, "FX1:");
     size_t merge_rm1_ci =
         find_message_commit(&data, "main: primo merge di rm");
-    CHECK(a_ci != NO_IDX && f1_ci != NO_IDX && b1_ci != NO_IDX &&
+    CHECK(a_ci != NO_IDX && f1_ci != NO_IDX && b3_ci != NO_IDX && c1_ci != NO_IDX &&
               fx1_ci != NO_IDX && merge_rm1_ci != NO_IDX,
           "blocchi branch: commit del repository di prova assenti");
 
@@ -1404,17 +1406,21 @@ static void test_real_labels(const char *repo)
     CHECK(ff_ok, "ff: blocco atteso sotto la punta F1 con upstream/main, "
                  "non unito a main");
 
-    bool b1_start = false;
+    bool b1_start = false, b2_start = false;
     for (size_t i = 0; i < sc.block_count; i++) {
         const RenderBranchBlock *b = &sc.blocks[i];
+        CHECK(!hist.shared[b->commit], "blocco su un commit condiviso: %s", b->text);
+        if (text_has_token(b->text, "branch2") && b->commit == c1_ci)
+            b2_start = true;
         if (!text_has_token(b->text, "branch1"))
             continue;
-        if (b->commit == b1_ci && text_has_token(b->text, "origin/branch1") &&
+        if (b->commit == b3_ci && text_has_token(b->text, "origin/branch1") &&
             render_block_has_branch(b, b1_b) &&
             b->branch == history_find_branch(&hist, "branch1"))
             b1_start = true;
     }
-    CHECK(b1_start, "branch1 e origin/branch1: blocco atteso insieme su B1 "
+    CHECK(b2_start, "branch2: blocco atteso sul primo commit esclusivo C1");
+    CHECK(b1_start, "branch1 e origin/branch1: blocco atteso insieme su B3 "
                     "col rappresentante branch1");
 
     bool fx_start = false;
@@ -1471,7 +1477,7 @@ static void test_real_labels(const char *repo)
         for (size_t k = 0; k < sc.dot_count && !base; k++)
             if (sc.dots[k].commit == b->commit)
                 base = &sc.dots[k];
-        CHECK(b->commit == b1_ci && base != NULL &&
+        CHECK(b->commit == b3_ci && base != NULL &&
                   b->row == base->row && b->p.x == base->p.x &&
                   b->p.y == (double)b->row + RENDER_BLOCK_DY,
               "block_at: blocco in riga propria sotto il primo commit di "
@@ -1656,7 +1662,7 @@ static void test_filter_ancestors(const char *repo)
         CHECK(sc.lane_count == 3,
               "filtro antenati: attese 3 corsie, ottenute %zu", sc.lane_count);
         static const char *const subj[6] = { "C2", "C1", "B2", "B1", "B", "A" };
-        static const size_t want_lane[6] = { 1, 1, 2, 2, 0, 0 };
+        static const size_t want_lane[6] = { 2, 2, 1, 1, 0, 0 };
         static const size_t want_row[6] = { 0, 1, 3, 4, 5, 6 };
         bool table_ok = sc.dot_count == 6;
         for (size_t i = 0; i < sc.dot_count && table_ok; i++) {
@@ -1675,7 +1681,7 @@ static void test_filter_ancestors(const char *repo)
                       mask[sc.lines[i].from] && mask[sc.lines[i].to],
                   "filtro antenati: arco con estremo nascosto");
         /* fra i commit visibili c'e' il solo blocco di branch2 (in riga
-         * propria subito sotto C1, che sta alla riga compatta 1 in corsia 1)
+         * propria subito sotto C1, che sta alla riga compatta 1 in corsia 2)
          * e il solo tag base-b (sul commit B, riga di scena 5, corsia 0) */
         size_t c1 = find_message_commit(&data, "C1:");
         size_t b_ci = find_message_commit(&data, "B:");
@@ -1691,7 +1697,7 @@ static void test_filter_ancestors(const char *repo)
                       text_has_token(b->text, "branch2") &&
                       !b->has_remote && b->has_local,
                   "filtro antenati: blocco atteso per il solo branch2");
-            CHECK(b->row == 1 && b->p.x == 1.0 && b->p.y == 2.0,
+            CHECK(b->row == 1 && b->p.x == 2.0 && b->p.y == 2.0,
                   "filtro antenati: blocco branch2 fuori dalla riga/corsia "
                   "compatta attesa (riga commit %zu, x %.2f, y %.2f)",
                   b->row, b->p.x, b->p.y);

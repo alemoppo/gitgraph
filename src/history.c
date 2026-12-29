@@ -12,8 +12,8 @@
  *    padre dedotto; resta ambiguo solo il nome da usare fra loro.
  *
  * 2. Appartenenza dei commit. I tronchi precedono i rami laterali e i padri
- *    precedono i figli. Per le diramazioni sorelle una corsia rappresenta
- *    il tratto condiviso, segnalato come ambiguo.
+ *    precedono i figli. Il tratto condiviso fra diramazioni sorelle resta
+ *    senza proprietario finche' un override non risolve il bivio.
  *
  * 3. Punto di diramazione f(b): il primo commit che, risalendo la catena dei
  *    primi genitori dalla punta di b, appartiene alla regione propria di
@@ -95,7 +95,6 @@ typedef struct {
     size_t ahead_node;   /* remoto che estende la punta del rappresentante */
     int ll_rank;         /* rank minimo dei membri long-lived, -1 se nessuno */
     bool trunk;           /* il rappresentante e' long-lived: famiglia di tronco */
-    bool merged_into_trunk; /* preferenza grafica per i tratti condivisi */
     size_t f;            /* punto di diramazione, NO_POS se assente */
     size_t fork_dec;     /* punto di diramazione usato per la scelta del padre */
     size_t first_own;    /* primo commit proprio, NO_POS se assente */
@@ -329,63 +328,48 @@ static void finalize_nodes(Ctx *ctx)
     strmap_free(locals);
 }
 
-/* %(upstream) e' una ref completa: due nomi brevi simili non bastano.
- * La relazione da sola non prova una linea comune (es. push divergente).
- * In presenza di piu' locali con lo stesso upstream preferiamo l'omonimo.
+/* git switch -c feature origin/develop puo' configurare origin/develop
+ * come upstream di feature: la base non e' uno specchio. Per unire le
+ * linee servono nome canonico identico e punte sui primi genitori.
  * Senza tracking esplicito, solo un remoto omonimo univoco e allineato
  * puo' rappresentare la stessa linea (deduzione, non certezza). */
 static void tracking_tips(Ctx *ctx, size_t *tips)
 {
     History *h = ctx->out;
-    StrMap *remote_refs = strmap_new();
-    size_t *local = xmalloc((h->branch_count + 1) * sizeof *local);
     size_t *matches = xcalloc(h->branch_count + 1, sizeof *matches);
     bool *local_tip = xcalloc(ctx->d->commit_count + 1, sizeof *local_tip);
     for (size_t i = 0; i < h->branch_count; ++i) {
         BranchNode *b = &h->branches[i];
         tips[i] = b->tip_pos;
-        local[i] = NO_POS;
-        const GitRef *r = &ctx->d->refs[b->ref_index];
         if (b->is_remote) {
-            if (r->full_name)
-                strmap_put(remote_refs, r->full_name, (void *)(uintptr_t)(i + 1));
             void *v = strmap_get(ctx->name_map, b->canonical);
             if (v)
                 matches[(size_t)(uintptr_t)v - 1]++;
         } else if (tips[i] != NO_POS)
             local_tip[tips[i]] = true;
     }
-    for (size_t i = 0; i < h->branch_count; ++i) {
-        BranchNode *b = &h->branches[i];
-        const char *up = ctx->d->refs[b->ref_index].upstream;
-        if (b->is_remote || !up || tips[i] == NO_POS) continue;
-        void *v = strmap_get(remote_refs, up);
-        if (!v) continue;
-        size_t j = (size_t)(uintptr_t)v - 1;
-        const BranchNode *r = &h->branches[j];
-        if (!strcmp(r->canonical, b->name))
-            local[j] = i;
-        else if (!r->is_long_lived && !strmap_get(ctx->name_map, r->canonical))
-            local[j] = local[j] == NO_POS ? i : h->branch_count;
-    }
     for (size_t j = 0; j < h->branch_count; ++j) {
         BranchNode *remote = &h->branches[j];
         if (!remote->is_remote || remote->is_long_lived || tips[j] == NO_POS)
             continue;
-        size_t i = local[j];
-        if (i == NO_POS) {
-            void *v = strmap_get(ctx->name_map, remote->canonical);
-            if (!v) continue;
-            i = (size_t)(uintptr_t)v - 1;
-            const BranchNode *b = &h->branches[i];
-            if (b->is_remote || matches[i] != 1 || ctx->d->refs[b->ref_index].upstream)
+        void *v = strmap_get(ctx->name_map, remote->canonical);
+        if (!v) continue;
+        size_t i = (size_t)(uintptr_t)v - 1;
+        const BranchNode *b = &h->branches[i];
+        if (b->is_remote || tips[i] == NO_POS) continue;
+        const char *up = ctx->d->refs[b->ref_index].upstream;
+        if (up) {
+            const char *ref = ctx->d->refs[remote->ref_index].full_name;
+            if (!ref || strcmp(up, ref))
+                continue;
+        } else {
+            if (matches[i] != 1)
                 continue;
             /* La punta coincide con un altro locale: preserva gli alias
              * reali invece di dedurre un tracking dal solo nome. */
             if (tips[i] != tips[j] && local_tip[tips[j]])
                 continue;
         }
-        if (i >= h->branch_count || tips[i] == NO_POS) continue;
         size_t newer = tips[i] < tips[j] ? tips[i] : tips[j];
         size_t older = tips[i] < tips[j] ? tips[j] : tips[i];
         size_t cur = newer;
@@ -396,8 +380,6 @@ static void tracking_tips(Ctx *ctx, size_t *tips)
     }
     free(local_tip);
     free(matches);
-    free(local);
-    strmap_free(remote_refs);
 }
 
 /* Gli alias dipendono sempre dalle punte reali, anche quando il tracking
@@ -1459,9 +1441,8 @@ static void assign_family(Ctx *ctx, size_t fi)
 /* ---------- proprietario dei commit ---------- */
 
 /* Ordine di reclamo delle famiglie: i tronchi per primi (nell'ordine di
- * [long-lived]), poi un padre prima dei figli. Fra fratelli disegna il tratto
- * comune nella corsia gia' integrata nel tronco, poi usa l'ordine topologico.
- * La scelta della corsia non stabilisce il padre. */
+ * [long-lived]), poi un padre prima dei figli. A parita' vale l'ordine
+ * topologico. I tratti ambigui vengono separati da mark_shared. */
 static const Ctx *g_owner_ctx;
 
 static size_t owner_birth(const Family *f)
@@ -1479,8 +1460,6 @@ static int cmp_claim_order(const void *pa, const void *pb)
         return fa->trunk ? -1 : 1;
     if (fa->trunk && fa->ll_rank != fb->ll_rank)
         return fa->ll_rank < fb->ll_rank ? -1 : 1;
-    if (fa->merged_into_trunk != fb->merged_into_trunk)
-        return fa->merged_into_trunk ? -1 : 1;
     size_t ba = owner_birth(fa);
     size_t bb = owner_birth(fb);
     if (ba != bb)
@@ -1577,10 +1556,6 @@ static void compute_owners(Ctx *ctx)
     size_t root_count = 0;
     for (size_t f = 0; f < fc; f++) {
         parent[f] = family_parent_family(ctx, f);
-        if (parent[f] != NO_POS && ctx->families[parent[f]].trunk &&
-            ctx->families[f].tip_idx < cc)
-            ctx->families[f].merged_into_trunk =
-                bitset_test(ctx->families[parent[f]].reach, ctx->families[f].tip_idx);
         if (parent[f] == NO_POS)
             roots[root_count++] = f;
         else
@@ -1665,9 +1640,9 @@ static void compute_owners(Ctx *ctx)
     free(all);
 }
 
-/* Una corsia e' necessaria anche quando la proprieta' non e' deducibile.
- * Segnala il tratto conteso, fermandoti al primo tronco. Un override che
- * risolve la biforcazione ha precedenza sul suggerimento automatico. */
+/* Un tratto conteso non appartiene a nessuno dei due fratelli. Si ferma
+ * al tronco o alla punta di un ramo preesistente. Un override che risolve
+ * la biforcazione ha precedenza sul suggerimento automatico. */
 static void mark_shared(Ctx *ctx)
 {
     History *h = ctx->out;
@@ -1685,8 +1660,10 @@ static void mark_shared(Ctx *ctx)
         }
         if (!unresolved) continue;
         for (size_t c = fam->fork_dec; c != NO_POS && ctx->trunk_at[c] == NO_POS &&
-             !h->shared[c]; c = first_parent(ctx, c))
+             ctx->tip_at[c] == NO_POS && !h->shared[c]; c = first_parent(ctx, c)) {
             h->shared[c] = true;
+            h->commit_owner[c] = NO_POS;
+        }
     }
 }
 
@@ -1708,7 +1685,7 @@ static void merge_hints(Ctx *ctx)
         char *hint = xstrndup(name, len);
         if (config_refname_syntax_ok(hint)) {
             for (size_t p = c->parent_idx[1]; p < count && h->commit_owner[p] == NO_POS &&
-                 !h->merge_hint[p]; p = first_parent(ctx, p))
+                 !h->shared[p] && !h->merge_hint[p]; p = first_parent(ctx, p))
                 h->merge_hint[p] = xstrdup(hint);
         }
         free(hint);

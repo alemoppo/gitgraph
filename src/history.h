@@ -95,9 +95,8 @@ typedef struct {
 
     /* Proprietario dei commit: un indice per commit di data->commits, con
      * l'indice in `branches` del ramo che lo reclama oppure SIZE_MAX se
-     * nessun ramo lo reclama (per esempio la catena di un ramo cancellato
-     * dopo un merge: e' raggiungibile, ma non appartiene piu' a nessuno).
-     * In layout questi commit restano nella corsia anonima, in coda.
+     * nessun ramo lo reclama. I tratti condivisi e le catene anonime di
+     * rami cancellati usano due gruppi distinti di corsie.
      *
      * La regola: i tronchi reclamano la loro catena dei primi genitori
      * nell'ordine di [long-lived], seguiti dai loro prolungamenti remoti
@@ -105,12 +104,11 @@ typedef struct {
      * dalla punta, i commit non ancora assegnati, fermandosi al primo gia'
      * assegnato (il suo punto di diramazione). Un padre reclama sempre prima
      * dei figli, cosi' il figlio si ferma al fork e non risale oltre. I nomi
-     * non decidono niente: fra fratelli si preferisce la corsia gia' integrata
-     * nel tronco e poi l'ordine topologico.
+     * non decidono niente: i tratti ambigui restano senza proprietario.
      *
      * NULL quando non c'e' nessun branch. */
     size_t *commit_owner;
-    bool *shared;        /* tratto comune ambiguo: owner serve solo al layout */
+    bool *shared;        /* tratto comune ambiguo: nessun proprietario */
     char **merge_hint;   /* nome storico dal messaggio, non un ref da usare */
 } History;
 

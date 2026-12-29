@@ -11,7 +11,7 @@
  *     (riferimento non raggiungibile) lascia la riga a SIZE_MAX;
  *   - una CORSIA (colonna): 0 = la piu' a sinistra. I tronchi (long-lived)
  *     occupano le prime corsie, nell'ordine di [long-lived] (il tronco e' la
- *     corsia 0); dopo il blocco anonimo gli altri rami possono riusare una
+ *     corsia 0); dopo le corsie anonime e condivise, gli altri rami riusano una
  *     corsia se i loro intervalli di righe, tratti verticali inclusi, sono
  *     disgiunti. La corsia da sola non identifica una famiglia.
  *
@@ -34,31 +34,25 @@
  * stessa riga non stanno nella stessa corsia.
  *
  * COMMIT. Oltre ai nodi-branch, la disposizione assegna una RIGA e una CORSIA
- * a ogni commit del log: la riga e' la sua posizione topologica, la corsia e'
- * quella del ramo proprietario (History.commit_owner). Senza rami (nessun
+ * a ogni commit del log: la riga e' la sua posizione topologica. Se ha un
+ * proprietario (History.commit_owner) ne usa la corsia. Senza rami (nessun
  * riferimento locale o remoto, per esempio una storia raggiungibile solo
  * tramite tag) non ci sono nodi-branch, ma i commit restano nel layout: sono
  * tutti anonimi.
  *
- * CORSIE ANONIME. I commit che nessun ramo reclama (la catena di un ramo
- * sparito dopo un merge) sono raggruppati in CATENE: componenti connesse di
- * commit anonimi unite dai primi genitori. Il blocco delle corsie anonime sta
- * subito a destra dei tronchi, prima dei rami con nome: i commit senza
- * proprietario restano cosi' accanto al tronco da cui pendono, senza spostare
- * fuori i rami con nome. Le corsie del blocco si assegnano per intervalli di
- * righe (colorazione greedy, in ordine di riga): l'intervallo di una catena va
- * dalla riga del suo commit piu' recente a quella del genitore del suo commit
- * piu' vecchio; due catene con intervalli sovrapposti stanno in corsie diverse,
- * due no possono condividerne una. Cosi' nessun arco passa sopra il nodo di
- * un'altra catena nella stessa corsia, ed e' il caso normale che N rami
- * creati, mergiati e cancellati in sequenza usino una sola corsia anonima.
+ * CORSIE SENZA PROPRIETARIO. Subito dopo i tronchi vengono le catene anonime
+ * (es. un ramo cancellato dopo un merge), poi i tratti condivisi fra rami
+ * ambigui (History.shared). Entrambi seguono i primi genitori; i tratti
+ * condivisi si separano a ogni bivio fra loro. All'interno di ciascun gruppo
+ * le catene con intervalli disgiunti riusano la corsia. L'intervallo include
+ * i tratti verticali fino alla base e agli eventuali merge.
  *
  * ARCHI TRA COMMIT. Per ogni commit e ogni suo genitore c'e' un solo arco:
  *   - LAYOUT_CEDGE_FIRST_PARENT: il primo genitore nella STESSA corsia (la
  *     catena dei primi genitori che resta sulla corsia);
  *   - LAYOUT_CEDGE_BRANCH: il primo genitore in un'ALTRA corsia. E' la
  *     diramazione: parte dal commit proprietario piu' vecchio di un ramo (o
- *     dal fondo di una catena anonima) e arriva al suo primo genitore. Il
+ *     dal fondo di un tratto anonimo o condiviso) e va al primo genitore. Il
  *     punto di diramazione e' il primo genitore reale, non il campo fork del
  *     modello; l'arco non esiste se il genitore e' nella stessa corsia, dove
  *     duplicherebbe l'arco di catena;
@@ -108,8 +102,8 @@ typedef enum {
 typedef struct {
     size_t commit; /* indice in GitData.commits */
     size_t row;    /* riga (posizione topologica, 0 = piu' recente) */
-    size_t lane;   /* corsia del proprietario, o una del blocco anonimo */
-    size_t owner;  /* indice del BranchNode proprietario, SIZE_MAX se anonimo */
+    size_t lane;   /* corsia del proprietario, anonima o condivisa */
+    size_t owner;  /* indice del BranchNode, SIZE_MAX se anonimo o condiviso */
 } LayoutCommit;
 
 typedef struct {
@@ -129,9 +123,10 @@ typedef struct {
     size_t commit_count;
     LayoutCommitEdge *cedges;
     size_t cedge_count;
-    size_t anon_lane;       /* prima corsia del blocco anonimo, SIZE_MAX se
-                               nessun commit e' senza proprietario */
+    size_t anon_lane;       /* prima corsia anonima o SIZE_MAX */
     size_t anon_lane_count; /* corsie del blocco anonimo (la sua larghezza) */
+    size_t shared_lane;     /* prima corsia dei tratti condivisi o SIZE_MAX */
+    size_t shared_lane_count;
 
     size_t lanes; /* numero di corsie usate (branch e commit) */
 } Layout;

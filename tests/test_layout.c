@@ -13,8 +13,8 @@
  *    (branch1 e branch2 -> main);
  *  - corsie contigue 0..lanes-1; il blocco anonimo (una o piu' corsie) sta
  *    subito dopo i tronchi e nessun nodo-branch lo usa;
- *  - ogni commit con riga, corsia del proprietario (o del blocco anonimo) e
- *    proprietario; la catena dei primi genitori di un tronco resta sulla sua
+ *  - ogni commit con riga e corsia del proprietario, anonima o condivisa;
+ *    la catena dei primi genitori di un tronco resta sulla sua
  *    corsia; l'arco di merge punta al secondo genitore; l'arco di diramazione
  *    va dal commit proprietario piu' vecchio (o dal fondo di una catena
  *    anonima) al suo primo genitore, in un'altra corsia;
@@ -359,18 +359,19 @@ static void check_table(const char *repo)
     } attesa[] = {
         {"X", 0, 0, "origin/main"},
         {"M", 1, 0, "main"},
-        {"C2", 2, 2, "branch2"},
-        {"C1", 3, 2, "branch2"},
+        {"C2", 2, 3, "branch2"},
+        {"C1", 3, 3, "branch2"},
         {"C", 4, 0, "main"},
-        {"B3", 5, 1, "branch1"},
-        {"B2", 6, 2, "branch2"},
-        {"B1", 7, 2, "branch2"},
+        {"B3", 5, 2, "branch1"},
+        {"B2", 6, 1, "-"},
+        {"B1", 7, 1, "-"},
         {"B", 8, 0, "main"},
         {"A", 9, 0, "main"},
     };
     CHECK(lay.commit_count == 10, "sintetico: %zu commit, attesi 10",
           lay.commit_count);
-    CHECK(lay.lanes == 3, "sintetico: %zu corsie, attese 3", lay.lanes);
+    CHECK(lay.lanes == 4 && lay.shared_lane == 1 && lay.shared_lane_count == 1,
+          "sintetico: %zu corsie, attese 4 di cui una condivisa", lay.lanes);
     CHECK(lay.anon_lane == NO_TIP, "sintetico: corsia anonima non attesa");
     unsigned char *visti = xcalloc(lay.commit_count ? lay.commit_count : 1, 1);
     for (size_t k = 0; k < sizeof attesa / sizeof attesa[0]; k++) {
@@ -391,8 +392,7 @@ static void check_table(const char *repo)
         const char *owner = cell->owner == NO_TIP
                                 ? "-"
                                 : hist.branches[cell->owner].name;
-        CHECK(cell->owner != NO_TIP &&
-                  strcmp(owner, attesa[k].proprietario) == 0,
+        CHECK(strcmp(owner, attesa[k].proprietario) == 0,
               "sintetico: '%s' proprietario '%s', atteso '%s'",
               attesa[k].soggetto, owner, attesa[k].proprietario);
     }
@@ -431,8 +431,7 @@ static void check_table(const char *repo)
               strcmp(hist.branches[lay.commits[x].owner].name, "origin/main") == 0,
           "sintetico: X (in anticipo) non e' di origin/main o non e' figlio di M");
 
-    /* B1 e B2 sono condivisi; per il disegno seguono la corsia integrata
-     * in main (branch2). Il bivio e' sempre B2. */
+    /* B1 e B2 restano separati anche dopo il merge di branch2 in main. */
     CHECK(hist.shared[6] && hist.shared[7] && !hist.shared[5] && !hist.shared[3],
           "sintetico: solo il tratto B1-B2 e' ambiguo");
     {
@@ -445,7 +444,7 @@ static void check_table(const char *repo)
             {"M", "C", LAYOUT_CEDGE_FIRST_PARENT},
             {"M", "C2", LAYOUT_CEDGE_MERGE_PARENT},
             {"C2", "C1", LAYOUT_CEDGE_FIRST_PARENT},
-            {"C1", "B2", LAYOUT_CEDGE_FIRST_PARENT},
+            {"C1", "B2", LAYOUT_CEDGE_BRANCH},
             {"C", "B", LAYOUT_CEDGE_FIRST_PARENT},
             {"B3", "B2", LAYOUT_CEDGE_BRANCH},
             {"B2", "B1", LAYOUT_CEDGE_FIRST_PARENT},
@@ -496,7 +495,8 @@ static void check_table(const char *repo)
         layout_build(&lay, &hist);
         size_t b1 = history_find_branch(&hist, "branch1");
         size_t b2 = history_find_branch(&hist, "branch2");
-        CHECK(!hist.shared[6] && !hist.shared[7] && lay.commits[6].owner == b1 &&
+        CHECK(!lay.shared_lane_count && lay.lanes == 3 &&
+              !hist.shared[6] && !hist.shared[7] && lay.commits[6].owner == b1 &&
               lay.commits[7].owner == b1 && edge_exists(&lay, b2, b1, LAYOUT_EDGE_PARENT),
               "sintetico: override ignorato sul tratto condiviso");
         CHECK(cedge_exists(&lay, 3, 6, LAYOUT_CEDGE_BRANCH) &&
@@ -828,6 +828,39 @@ static void check_named_reuse(void)
     layout_free(&lay);
 }
 
+/* Due tratti condivisi (1, 2) confluiscono nel tratto comune 3..4.
+ * La catena 6 puo' riusare una corsia, salvo quando un merge la prolunga
+ * sopra il bivio. La corsia anonima di 5 resta sempre distinta. */
+static void check_shared_reuse(void)
+{
+    size_t parents[][2] = {{7, 6}, {3}, {3}, {4}, {7}, {7}, {7}};
+    GitCommit commits[8] = {0};
+    for (size_t i = 0; i < 7; ++i) {
+        commits[i].parent_idx = parents[i];
+        commits[i].parent_count = 1;
+    }
+    GitData data = {.commit_count = 8, .commits = commits};
+    size_t owners[] = {0, NO_TIP, NO_TIP, NO_TIP, NO_TIP, NO_TIP, NO_TIP, 0};
+    bool shared[] = {false, true, true, true, true, false, true, false};
+    BranchNode main_branch = {.name = "main", .tip_pos = 0, .is_long_lived = true};
+    History h = {.data = &data, .branches = &main_branch, .branch_count = 1,
+                 .commit_owner = owners, .shared = shared};
+    for (size_t merge = 0; merge <= 1; ++merge) {
+        commits[0].parent_count = 1 + merge;
+        Layout lay;
+        layout_build(&lay, &h);
+        CHECK(lay.anon_lane_count == 1 && lay.commits[5].lane == 1 &&
+              lay.shared_lane == 2 && lay.shared_lane_count == 3 + merge,
+              "bivio condiviso: riuso errato (merge=%zu)", merge);
+        CHECK(lay.commits[1].lane != lay.commits[2].lane &&
+              cedge_exists(&lay, 1, 3, LAYOUT_CEDGE_BRANCH) &&
+              cedge_exists(&lay, 2, 3, LAYOUT_CEDGE_BRANCH) &&
+              cedge_exists(&lay, 3, 4, LAYOUT_CEDGE_FIRST_PARENT),
+              "bivio condiviso: geometria errata (merge=%zu)", merge);
+        layout_free(&lay);
+    }
+}
+
 /* ---------- modello artificiale: ciclo di paternita' ---------------------- */
 
 /* Due famiglie che si indicano a vicenda: nessuna e' radice, quindi la visita
@@ -882,6 +915,7 @@ int main(int argc, char **argv)
     /* i modelli artificiali non hanno bisogno di un repository */
     check_unassigned_families();
     check_named_reuse();
+    check_shared_reuse();
     check_empty_layout();
 
     GitData data;
@@ -920,7 +954,7 @@ int main(int argc, char **argv)
           "commit nel layout = %zu, commit = %zu", lay.commit_count,
           data.commit_count);
 
-    /* corsie contigue 0..lanes-1: usate dai nodi o dalla corsia anonima */
+    /* corsie contigue 0..lanes-1: usate dai nodi o dai commit senza nome */
     if (lay.lanes > 0) {
         unsigned char *usata = xcalloc(lay.lanes, 1);
         for (size_t i = 0; i < lay.node_count; i++) {
@@ -929,10 +963,9 @@ int main(int argc, char **argv)
             if (lay.nodes[i].lane < lay.lanes)
                 usata[lay.nodes[i].lane] = 1;
         }
-        for (size_t k = 0; k < lay.anon_lane_count && lay.anon_lane != NO_TIP;
-             k++) {
-            size_t lane = lay.anon_lane + k;
-            CHECK(lane < lay.lanes, "corsia anonima %zu fuori intervallo", lane);
+        for (size_t k = 0; k < lay.commit_count; ++k) {
+            size_t lane = lay.commits[k].lane;
+            CHECK(lane < lay.lanes, "corsia commit %zu fuori intervallo", lane);
             if (lane < lay.lanes)
                 usata[lane] = 1;
         }
@@ -1016,6 +1049,10 @@ int main(int argc, char **argv)
           "branch2: manca l'arco tratteggiato verso main");
     CHECK(hist.shared[commit_subject(&data, "B2")] && hist.shared[commit_subject(&data, "B1")],
           "B1 e B2 devono essere segnalati come condivisi");
+    size_t isolated_root = commit_subject(&data, "R");
+    CHECK(isolated_root != NO_TIP && hist.shared[isolated_root] &&
+          lay.commits[isolated_root].owner == NO_TIP,
+          "radice R attribuita a uno dei tre rami isolati");
     size_t ff = history_find_branch(&hist, "ff");
     CHECK(ff != NO_TIP && lay.nodes[ff].lane == lay.nodes[mi].lane &&
           lay.nodes[ff].label_of == mi, "ff: etichetta sulla corsia del tronco");
@@ -1026,7 +1063,7 @@ int main(int argc, char **argv)
         const char *proprietario;
     } owners[] = {
         {"A", "main"},       {"B", "main"},         {"terza revisione", "main"},
-        {"B1", "branch1"},   {"B2", "branch1"},     {"B3", "branch1"},
+        {"B1", "-"},         {"B2", "-"},           {"B3", "branch1"},
         {"C1", "branch2"},   {"C2", "branch2"},
         {"Merge branch 'branch1' (--no-ff)", "main"},
     };
@@ -1038,8 +1075,7 @@ int main(int argc, char **argv)
         const LayoutCommit *cell = &lay.commits[ci];
         const char *owner =
             cell->owner == NO_TIP ? "-" : hist.branches[cell->owner].name;
-        CHECK(cell->owner != NO_TIP &&
-                  strcmp(owner, owners[k].proprietario) == 0,
+        CHECK(strcmp(owner, owners[k].proprietario) == 0,
               "commit '%s': proprietario '%s', atteso '%s'",
               owners[k].soggetto, owner, owners[k].proprietario);
     }
@@ -1152,10 +1188,10 @@ int main(int argc, char **argv)
              LAYOUT_CEDGE_MERGE_PARENT},
             {"SP2", 0, "SP1", LAYOUT_CEDGE_FIRST_PARENT},
             {"SP1", 0, "B3", LAYOUT_CEDGE_BRANCH},
-            {"B3", 0, "B2", LAYOUT_CEDGE_FIRST_PARENT},
+            {"B3", 0, "B2", LAYOUT_CEDGE_BRANCH},
             {"OB", 0, "R", LAYOUT_CEDGE_BRANCH},
             {"OC", 0, "R", LAYOUT_CEDGE_BRANCH},
-            {"OA", 0, "R", LAYOUT_CEDGE_FIRST_PARENT},
+            {"OA", 0, "R", LAYOUT_CEDGE_BRANCH},
             {"AC2", 0, "AC1", LAYOUT_CEDGE_FIRST_PARENT},
             {"AC1", 0, "X", LAYOUT_CEDGE_BRANCH},
             {"X", 0, "A", LAYOUT_CEDGE_BRANCH},

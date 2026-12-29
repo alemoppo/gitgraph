@@ -186,13 +186,17 @@ bugfix/1 = release/1.0
     `release/hotfix-*` prima di `release/*`, `release/hotfix-3` resta dove
     l'ha messo la prima riga e le successive non lo spostano né lo duplicano;
   - un riferimento remoto conta per il suo **nome canonico**:
-    `origin/release/2.0` corrisponde a `release/2.0` (è lo stesso ramo di
-    `release/2.0`); nel modello un remoto con la stessa punta del branch
-    locale è uno **specchio** (relazione certa), mentre un remoto con punta
-    diversa condivide la genealogia quando Git conferma il tracking e le due
-    punte sono sulla stessa catena dei primi genitori. In assenza di tracking,
-    un solo remoto omonimo sulla stessa linea viene associato come ipotesi
-    (`dedotto`), salvo che la sua punta coincida già con un altro locale.
+    per `origin/release/2.0` è `release/2.0`. Se il locale omonimo punta
+    allo stesso commit, il remoto è uno **specchio** (relazione certa).
+    Con punte diverse, GitGraph unisce la genealogia di due omonimi se Git
+    conferma il tracking e le punte sono sulla stessa catena dei primi
+    genitori. In assenza di tracking, un solo remoto omonimo sulla stessa
+    linea viene associato come ipotesi (`dedotto`), salvo che la sua punta
+    coincida già con un altro locale.
+  - `git switch -c feature origin/develop` può impostare `origin/develop`
+    come upstream di `feature`. GitGraph conserva questa informazione per
+    Update. Dopo il primo commit su `feature`, il grafo mostra la
+    diramazione dalla base remota `origin/develop`.
 - **`[parents]`**: override manuali con precedenza sull'euristica; stato
   `configurato`, non un fatto ricavato da Git. Niente wildcard. Un nome
   esatto ha precedenza. Se esiste solo un remoto `origin/feat`, si può
@@ -251,19 +255,17 @@ nella sezione "Rendering").
   dipende dall'ordine dei nomi: un branch che incontra la **punta** di un
   altro ramo si e' diramato li'; i tronchi (long-lived) proseguono sempre, per
   che non possono essere una diramazione di un altro ramo.
-- **Proprietario dei commit**: ogni commit del log ha un proprietario, uno
-  solo, esportato dal modello (`History.commit_owner`). I tronchi reclamano la
+- **Proprietario dei commit**: ogni commit del log ha al massimo un
+  proprietario (`History.commit_owner`). I tronchi reclamano la
   loro catena dei primi genitori per primi, nell'ordine di `[long-lived]`.
   Un remoto omonimo in anticipo lungo la stessa catena ha precedenza sui
   rami laterali per il tratto che prolunga il tronco. Poi
   ogni altro ramo reclama, risalendo dalla punta, i commit non ancora
   assegnati, fermandosi al primo gia' assegnato (il suo punto di diramazione).
   Nella visita dei rami restanti il padre precede i figli, cosi' il figlio si ferma al fork e
-  non risale oltre. Per disegnare un tratto condiviso si preferisce la corsia
-  già integrata nel tronco, poi l'ordine topologico. Un commit che nessun ramo reclama (la catena di
-  un ramo cancellato dopo un merge: e' raggiungibile, ma non appartiene piu' a
-  nessuno) resta senza proprietario e il layout lo raggruppa in **catene
-  anonime** (vedi la disposizione del grafo).
+  non risale oltre. Restano senza proprietario i **tratti condivisi** fra
+  rami ambigui e le **catene anonime**, ad esempio quelle di un ramo
+  cancellato dopo un merge. Hanno corsie distinte.
 - **Biforcazioni**: né l'ordine alfabetico né la data del primo commit
   distinguono il padre dal figlio. Il test `invariance` permuta i
   nomi e verifica che stato, padre, candidati e padre suggerito restino
@@ -272,7 +274,7 @@ nella sezione "Rendering").
   nome canonico ma punte diverse (`main` e `origin/main` indietro di un
   commit) restano due riferimenti distinti, ciascuno con la propria punta; lo
   **specchio** si dichiara solo quando la punta coincide davvero. Per una
-  coppia locale/upstream allineata GitGraph usa la punta più avanzata per
+  coppia locale/upstream omonima e allineata GitGraph usa la punta più avanzata per
   ricostruire la linea, mantenendo entrambi i riferimenti per la navigazione.
   Un puntatore già sul tronco viene mostrato come etichetta nella sua corsia.
 - **Primo commit proprio** (`first_own_commit`): il piu' vecchio commit
@@ -283,8 +285,8 @@ nella sezione "Rendering").
   (nessun ramo piu' antico condiviso, o nessun candidato sopravvive ai
   filtri), il modello lo dichiara: stato `nessuno`, messaggio che lo dice e
   `genealogy_undetermined` a `true` nel modello.
-- **Stati del padre**: `certo` (specchio o legame di tracking allineato
-  indicato da Git), `configurato` (dichiarato in
+- **Stati del padre**: `certo` (specchio o tracking indicato da Git fra
+  rami omonimi e allineati), `configurato` (dichiarato in
   `[parents]` di `graph.cfg`, non un fatto dedotto), `dedotto` (una sola
   ipotesi plausibile), `ambiguo` (piu' ipotesi indistinguibili: non si inventa
   un padre), `nessuno`. Si sceglie in quest'ordine: se il punto di diramazione
@@ -307,9 +309,10 @@ nella sezione "Rendering").
   lo stesso branch con un merge: resta `ambiguo` e la motivazione lo dichiara.
 - **Padre suggerito**: nei bivi ambigui entrambi i rami suggeriscono il
   tronco comune. Se manca un tronco restano senza suggerimento. Il tratto
-  condiviso ha una corsia per il disegno; nei dettagli del commit e nel
-  dump del layout è indicato come ambiguo. Git non registra l'ordine di
-  creazione dei rami.
+  condiviso ha una corsia propria, con i commit in lilla. I blocchi dei due
+  rami sono sotto i rispettivi primi commit esclusivi. Se `[parents]`
+  risolve il bivio, il tratto comune passa nella corsia del padre indicato.
+  Git non registra l'ordine di creazione dei rami.
 - **Gli ambigui si risolvono con `[parents]`**: finche' il padre non e'
   dichiarato in `graph.cfg`, il caso resta ambiguo e il layout mostra il
   suggerimento come tratteggio. Un override valido ha precedenza assoluta e
@@ -372,7 +375,8 @@ e gli archi tra commit.
   non finiscono in corsie diverse.
 - **Corsie**: i tronchi (long-lived) prendono le prime corsie, nell'ordine di
   `[long-lived]`: il tronco e' la corsia 0. Subito dopo i tronchi viene il
-  **blocco anonimo** (vedi sotto); poi i rami con nome. Questi riutilizzano
+  **blocco anonimo** (vedi sotto), seguito dai tratti condivisi e dai rami
+  con nome. Questi riutilizzano
   la prima corsia libera in ordine di riga. L'intervallo occupato comprende
   le punte, i commit propri e i tratti verticali fino ai gomiti di diramazione
   e di merge, estremi inclusi. Due intervalli disgiunti possono condividere
@@ -381,8 +385,7 @@ e gli archi tra commit.
   vecchio al piu' recente).
 - **Etichette**: `main` e `origin/main` allineati sulla catena dei primi
   genitori condividono la corsia, anche quando una punta è più avanti.
-  Vale anche per un upstream univoco con nome diverso. Se le storie
-  divergono rimangono separate. I riferimenti già sul tronco si leggono
+  Se le storie divergono rimangono separate. I riferimenti già sul tronco si leggono
   all'altezza del commit a cui puntano.
 - **Archi fra branch**: continui verso il padre certo, configurato o dedotto;
   tratteggiati verso il padre **suggerito** di un caso ambiguo, da mostrare
@@ -390,22 +393,21 @@ e gli archi tra commit.
   remote e i riferimenti della stessa famiglia non producono un arco: sono lo
   stesso ramo.
 - **Commit**: ogni commit ha una riga (la sua posizione topologica, la stessa
-  del dump) e una corsia: quella del ramo che lo possiede. Gli archi tra commit
+  del dump) e una corsia: quella del proprietario, condivisa o anonima. Gli archi tra commit
   hanno un tipo esplicito, uno solo per genitore: **primo genitore** (il
   genitore nella stessa corsia, la catena), **genitore di merge** (secondo
   genitore e successivi) e **diramazione** (il primo genitore in un'altra
-  corsia). L'arco di diramazione parte dal commit proprietario piu' vecchio di
-  un ramo (o dal fondo di una catena anonima) e va al suo primo genitore reale,
+  corsia). L'arco di diramazione parte dal primo commit esclusivo di un ramo
+  (o dal fondo di un tratto anonimo o condiviso) e va al suo primo genitore reale,
   non al punto di fork del modello: cosi' non duplica mai un arco di catena.
-- **Catene anonime**: i commit che nessun ramo reclama sono raggruppati in
+- **Catene anonime**: i commit senza ramo e fuori dai tratti condivisi formano
   catene, componenti connesse unite dai primi genitori. Il blocco delle corsie
   anonime sta subito a destra dei tronchi e prima dei rami con nome (i commit
   orfani restano accanto al tronco da cui pendono); nessun nodo-branch usa una
-  corsia del blocco. Le corsie si assegnano con una colorazione di intervalli,
-  in ordine di riga: l'intervallo di una catena va dalla riga del suo commit
-  piu' recente a quella del genitore del suo commit piu' vecchio; due catene con
-  intervalli sovrapposti stanno in corsie diverse, due no possono condividerne
-  una. Cosi' nessun arco passa sopra il nodo di un'altra catena nella stessa
+  corsia del blocco. Le catene con intervalli disgiunti possono condividere
+  una corsia. Il calcolo include i tratti verticali fino alla base della catena
+  e agli eventuali merge. La stessa regola vale fra tratti condivisi.
+  Così nessun arco passa sopra il nodo di un'altra catena nella stessa
   corsia, ed e' il caso normale che N rami creati, mergiati e cancellati in
   sequenza usino **una sola** corsia anonima. La larghezza del blocco e'
   `anon_lane_count` (le corsie vanno da `anon_lane` a `anon_lane +
@@ -617,7 +619,11 @@ eseguito da un altro programma. Non vengono pianificati fetch automatici.
 
 **Refresh** (`F5`) esegue `git fetch` in background e rilegge il grafo.
 Aggiorna i riferimenti remoti senza eseguire il pull o modificare i file
-di lavoro. Il titolo mostra il
+di lavoro. Refresh e Update rispettano le impostazioni di Git per il pruning.
+Per rimuovere durante il fetch i riferimenti ai branch cancellati sul server,
+puoi impostare `git config --local fetch.prune true` nel repository.
+Verifica prima i refspec personalizzati: se includono i tag, anche i tag
+locali possono essere rimossi. Il titolo mostra il
 percorso corrente. Ctrl+rotella mantiene il punto sotto il mouse nei limiti
 del grafo. Passando sui nodi si leggono i nomi di branch e tag o l'autore,
 la data UTC e un'anteprima del messaggio. `C` conferma la copia nella barra
@@ -747,7 +753,7 @@ Diciannove test senza finestra (15 se la GUI non e' compilata):
    `branch2` -> `main`), corsie contigue 0..lanes-1 col **blocco anonimo**
    subito dopo i tronchi. Verifica inoltre la **disposizione dei commit**: una
    cella per commit con riga, corsia e proprietario attesi (`A`,`B`,`C` a
-   `main`; `B1`..`B3` a `branch1`; `C1`,`C2` a `branch2`; il merge a `main`), la
+   `main`; `B1`,`B2` condivisi; `B3` a `branch1`; `C1`,`C2` a `branch2`; il merge a `main`), la
    catena dei primi genitori del tronco sulla sua corsia, l'arco di merge verso
    il secondo genitore, l'arco di diramazione dal commit proprietario piu'
    vecchio al suo primo genitore reale (in un'altra corsia), il commit `T1`
@@ -823,8 +829,11 @@ Diciannove test senza finestra (15 se la GUI non e' compilata):
    il grafo dei padri suggeriti non contenga cicli in nessuna permutazione, e
    costruisce i quattro casi di riproduzione mk3 (due rami nati dallo stesso
    punto, modalita' A e B con i nomi in entrambi gli ordini): tutti devono
-   risultare `ambigui` con lo stesso tronco suggerito. `graph_regressions`
-   verifica anche l'output di `--suggest-parents`, gli override con nomi
+   risultare `ambigui` con lo stesso tronco suggerito. Il test esamina anche
+   le corsie e i blocchi effettivi della scena con e senza riuso.
+   `graph_regressions` riproduce `s1` (rami con tratto comune) e `s7`
+   (creazione da un upstream di nome diverso dopo un clone) e verifica
+   l'output di `--suggest-parents`, gli override con nomi
    remoti, il tracking, i tag annidati e il tronco implicito `trunk`;
 9. `make_scale_small` + `scale_small`: ~363 riferimenti / 10.000 commit entro
    3 s; il test verifica il riuso delle corsie (tre in totale nelle fixture

@@ -20,6 +20,7 @@
 #include "gitdata.h"
 #include "history.h"
 #include "layout.h"
+#include "render.h"
 #include "util.h"
 
 #include <stdio.h>
@@ -1048,10 +1049,41 @@ static void check_mk3(const GitData *data, const char *p_name,
     }
     check_suggestions_acyclic(&hist, etichetta);
     gg_check_trunk_ancestry(&hist, data, etichetta);
-    {
+    for (int reuse = 0; reuse <= 1; ++reuse) {
         Layout lay;
-        layout_build(&lay, &hist);
+        layout_build_mode(&lay, &hist, reuse != 0);
         gg_check_layout(&lay, &hist, etichetta);
+        Render sc;
+        render_build(&sc, data, &hist, &lay, NULL);
+        CHECK(sc.lane_count == 4 && lay.shared_lane_count == 1,
+              "%s: attesi tronco, tratto comune e due rami", etichetta);
+        size_t shared = 0, forks = 0, blocks = 0;
+        for (size_t i = 0; i < sc.dot_count; ++i) {
+            const RenderDot *dot = &sc.dots[i];
+            if (!dot->shared) continue;
+            ++shared;
+            CHECK(!dot->anon && dot->lane == lay.shared_lane,
+                  "%s: tratto comune scambiato per ramo cancellato", etichetta);
+        }
+        for (size_t i = 0; i < sc.line_count; ++i) {
+            const RenderLine *line = &sc.lines[i];
+            if (!hist.shared[line->to] || hist.shared[line->from]) continue;
+            ++forks;
+            CHECK(line->kind == RENDER_LINE_BRANCH && line->dashed,
+                  "%s: un ramo sembra proseguire il tratto comune", etichetta);
+        }
+        for (size_t i = 0; i < sc.block_count; ++i) {
+            const RenderBranchBlock *block = &sc.blocks[i];
+            const BranchNode *b = &hist.branches[block->branch];
+            if (b->is_long_lived) continue;
+            ++blocks;
+            CHECK(block->commit == b->tip_pos && !hist.shared[block->commit] &&
+                  block->p.x == (double)lay.nodes[block->branch].lane,
+                  "%s: blocco di %s fuori dal commit esclusivo", etichetta, b->name);
+        }
+        CHECK(shared == 2 && forks == 2 && blocks == 2,
+              "%s: geometria del bivio incompleta (riuso=%d)", etichetta, reuse);
+        render_free(&sc);
         layout_free(&lay);
     }
     printf("%s: verificati '%s' e '%s' (fratelli, ambigui)\n", etichetta,
