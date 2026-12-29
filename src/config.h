@@ -123,7 +123,7 @@ bool config_refname_syntax_ok(const char *name);
 char *config_path_in_repo(const char *repo_path);
 
 /* Default impliciti: se la lista [long-lived] manca, il tronco e' `main`
- * oppure `master` (in quest'ordine), se esiste tra `branch_names`. */
+ * oppure `master` o `trunk` (in quest'ordine), se esiste tra `branch_names`. */
 void config_set_implicit_trunk(GraphConfig *cfg, char *const *branch_names,
                                size_t branch_count);
 

@@ -130,7 +130,12 @@ static void print_commit_layout(const GitData *data, const History *hist,
         const LayoutCommit *cell = &lay->commits[ci];
         char sh[16];
         gitdata_short_hash(data->commits[ci].hash, 8, sh);
-        if (cell->owner == (size_t)-1)
+        if (hist->shared && hist->shared[ci])
+            printf("  %4zu  %6zu  %-9s  (tratto condiviso, ambiguo)\n", cell->row, cell->lane, sh);
+        else if (hist->merge_hint && hist->merge_hint[ci])
+            printf("  %4zu  %6zu  %-9s  - (dal merge: %s)\n", cell->row, cell->lane, sh,
+                   hist->merge_hint[ci]);
+        else if (cell->owner == (size_t)-1)
             printf("  %4zu  %6zu  %-9s  -\n", cell->row, cell->lane, sh);
         else
             printf("  %4zu  %6zu  %-9s  %s\n", cell->row, cell->lane, sh,

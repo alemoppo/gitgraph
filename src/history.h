@@ -38,11 +38,8 @@ typedef enum {
  * suggerimento non e' un fatto dedotto, e' un aiuto per il layout. */
 typedef enum {
     SUGGESTION_NONE,     /* nessun suggerimento (padre deciso o nessun padre) */
-    SUGGESTION_DATE,     /* il candidato col primo commit proprio piu' vecchio */
-    SUGGESTION_NAME_TIE, /* a parita' di date: il nome (spareggio dichiarato) */
-    SUGGESTION_ANCESTOR  /* nessun fratello piu' vecchio: il primo antenato non
-                            fratello sotto il punto di diramazione (il ramo da
-                            cui il gruppo di fratelli si e' staccato) */
+    SUGGESTION_NAME_TIE, /* spareggio fra alias sulla stessa punta */
+    SUGGESTION_ANCESTOR  /* tronco comune sotto il bivio */
 } SuggestionBasis;
 
 typedef struct {
@@ -51,6 +48,7 @@ typedef struct {
     char *mirror_of;     /* remote-tracking che punta allo STESSO commit di un
                              altro branch ("origin/main" == "main"); nomi
                              uguali con punte diverse non bastano */
+    const char *lane_anchor; /* nome in prestito: etichetta su un'altra corsia */
     size_t ref_index;    /* indice in GitData.refs */
     size_t tip_pos;      /* indice del commit realmente puntato, SIZE_MAX se
                              fuori dal log: ogni riferimento conserva la sua
@@ -77,25 +75,15 @@ typedef struct {
                                per l'ordinamento dei figli nel layout), o NULL */
     size_t first_own_pos;   /* posizione topologica, SIZE_MAX se nessuno */
 
-    char **alias_members; /* altri riferimenti (nomi) sulla stessa punta: la
-                             stessa genealogia, quindi lo stesso padre dedotto;
+    char **alias_members; /* altri riferimenti sulla stessa punta reale,
                              in ordine alfabetico */
     size_t alias_count;
 
     char **candidates;    /* candidati (ordinati), solo informativo */
     size_t candidate_count;
 
-    /* Padre suggerito: valido solo con stato AMBIGUO. Non e' un padre
-     * dedotto ne' certo: e' il candidato ambiguo piu' antico (col primo
-     * commit proprio piu' vecchio del branch, data; a parita', il nome),
-     * dichiarato nella motivazione. Per il ramo piu' antico di un gruppo di
-     * fratelli, che fra i suoi fratelli non trova nessuno piu' antico, e' il
-     * primo antenato non fratello sotto il punto di diramazione (basis
-     * SUGGESTION_ANCESTOR): solo i veri radice (nessun antenato non fratello
-     * sotto il punto) restano senza suggerimento. Il grafo dei padri suggeriti
-     * non ha cicli (ogni salto scende nell'ordine data-nome, e un tronco non
-     * ha suggeritori propri). Serve a piazzare il branch (tratteggiato) finche'
-     * [parents] non dichiara il padre vero. */
+    /* Suggerimento per il layout: tronco comune o alias, mai la data del
+     * primo commit dopo una biforcazione. */
     char *suggested_parent;
     SuggestionBasis suggestion_basis;
 } BranchNode;
@@ -117,11 +105,13 @@ typedef struct {
      * dalla punta, i commit non ancora assegnati, fermandosi al primo gia'
      * assegnato (il suo punto di diramazione). Un padre reclama sempre prima
      * dei figli, cosi' il figlio si ferma al fork e non risale oltre. I nomi
-     * non decidono niente: l'ordine usa la struttura e, fra fratelli, l'eta'
-     * dei rami.
+     * non decidono niente: fra fratelli si preferisce la corsia gia' integrata
+     * nel tronco e poi l'ordine topologico.
      *
      * NULL quando non c'e' nessun branch. */
     size_t *commit_owner;
+    bool *shared;        /* tratto comune ambiguo: owner serve solo al layout */
+    char **merge_hint;   /* nome storico dal messaggio, non un ref da usare */
 } History;
 
 /* Costruisce il modello dei branch. `cfg` puo' essere NULL (nessun

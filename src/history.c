@@ -4,19 +4,16 @@
  * precalcolati una sola volta: nessuna scansione di hash nei passi interni.
  *
  * 1. Riferimenti e famiglie. Ogni riferimento (locale o remoto) e' un nodo e
- *    conserva la sua punta reale: due riferimenti con lo stesso nome canonico
- *    ma punte diverse NON vengono fusi, e non si dichiara alcuno specchio.Uno
+ *    conserva la sua punta reale. Una coppia di tracking allineata usa la
+ *    punta avanzata per la genealogia e la punta reale per i comandi. Uno
  *    specchio si ha solo quando un remoto punta allo stesso commit di un
  *    branch locale: e' un fatto ricavabile da Git. I riferimenti che puntano
  *    allo stesso commit formano una famiglia: stessa genealogia, quindi stesso
  *    padre dedotto; resta ambiguo solo il nome da usare fra loro.
  *
- * 2. Appartenenza dei commit. Le famiglie, nell'ordine deterministico
- *    (long-lived prima, poi nome), rivendicano i commit della propria catena
- *    dei primi genitori non ancora rivendicati: ogni commit appartiene alla
- *    "regione propria" della prima famiglia che lo attraversa. La scelta fra
- *    diramazioni sorelle (stesso punto di partenza) e' arbitraria ma stabile:
- *    la storia non registra quale sia nata prima.
+ * 2. Appartenenza dei commit. I tronchi precedono i rami laterali e i padri
+ *    precedono i figli. Per le diramazioni sorelle una corsia rappresenta
+ *    il tratto condiviso, segnalato come ambiguo.
  *
  * 3. Punto di diramazione f(b): il primo commit che, risalendo la catena dei
  *    primi genitori dalla punta di b, appartiene alla regione propria di
@@ -37,13 +34,7 @@
  *        dentro b e non sono figlie di b per is_child_at); se nessuna resta
  *        plausibile (b e' la prosecuzione e gli altri si sono staccati) la
  *        discesa continua sotto il punto;
- *      - se il primo punto e' interamente di famiglie nate su quel commit e
- *        b e' il piu' antico del gruppo per data (strettamente: a parita' la
- *        scelta spetta al nome e il modello non dipende dai nomi), la discesa
- *        continua sotto il punto fino al primo antenato non fratello (il
- *        tronco da cui il gruppo si e' staccato) e lo accoda ai candidati:
- *        e' elencato e puo' diventare il padre suggerito (vedi 6), ma non
- *        decide lo stato;
+ *      - fra fratelli si cerca il tronco comune senza confrontare le date;
  *    senza candidati il fallback sono i contenitori della punta.
  *
  *    Figli e padri si riconoscono dalla sola struttura (is_child_at, tempo
@@ -61,12 +52,8 @@
  *    il ramo potrebbe essere figlio di un fratello. Se non sono fratelli:
  *    un solo candidato e' il padre dedotto, e un tronco fra i candidati e'
  *    il padre dichiarato (un long-lived non si deduce). Piu' candidati:
- *    stato ambiguo con l'elenco e un suggerito, il fratello col primo commit
- *    proprio piu' vecchio (a parita', il nome; spareggio dichiarato); se il
- *    ramo e' il piu' antico del gruppo non c'e' un fratello eleggibile e il
- *    suggerito e' il primo antenato non fratello accodato (un tronco sempre,
- *    un altro antenato solo se piu' vecchio di b in data e nome, cosi' la
- *    catena dei suggeriti scende e non fa cicli). Un solo candidato-famiglia
+ *    stato ambiguo con l'elenco e, se presente, il tronco comune come
+ *    suggerimento di disposizione. Un solo candidato-famiglia
  *    con piu' nomi locali sulla stessa punta (alias veri): il padre e' la
  *    famiglia, il nome resta ambiguo con suggerimento per nome. Nessun
  *    candidato -> fallback: contenitori della punta (raggiungibilita'), o
@@ -100,23 +87,21 @@
 #define NO_POS ((size_t)-1)
 
 typedef struct {
-    size_t *nodes;       /* riferimenti con la stessa punta */
+    size_t *nodes;       /* riferimenti con la stessa punta genealogica */
     size_t node_count;
     size_t rep_node;     /* rappresentante: preferisce un nodo locale, poi
                             il primo in ordine di nome */
     size_t tip_idx;
+    size_t ahead_node;   /* remoto che estende la punta del rappresentante */
     int ll_rank;         /* rank minimo dei membri long-lived, -1 se nessuno */
     bool trunk;           /* il rappresentante e' long-lived: famiglia di tronco */
+    bool merged_into_trunk; /* preferenza grafica per i tratti condivisi */
     size_t f;            /* punto di diramazione, NO_POS se assente */
     size_t fork_dec;     /* punto di diramazione usato per la scelta del padre */
     size_t first_own;    /* primo commit proprio, NO_POS se assente */
     size_t *cand;        /* indici famiglia candidati */
     size_t cand_count;
-    size_t fork_cand;    /* quanti candidati stanno sul punto di diramazione;
-                            gli altri (in coda) sono antenati non fratelli,
-                            trovati sotto il punto dal ramo piu' antico di un
-                            gruppo di fratelli: elencati e suggeriti, ma non
-                            decidono lo stato */
+    size_t fork_cand;    /* candidati sul bivio, escluso il tronco in coda */
     BitSet *inside;      /* famiglie la cui catena contiene la sua punta */
     BitSet *reach;       /* commit raggiungibili dalla punta */
 } Family;
@@ -161,12 +146,6 @@ static size_t first_parent(const Ctx *ctx, size_t idx)
     if (!c || c->parent_count == 0)
         return NO_POS;
     return c->parent_idx[0];
-}
-
-static int64_t date_at(const Ctx *ctx, size_t idx)
-{
-    const GitCommit *c = commit_at(ctx, idx);
-    return c ? c->date : 0;
 }
 
 static const BranchNode *node_at(const Ctx *ctx, size_t i)
@@ -350,7 +329,106 @@ static void finalize_nodes(Ctx *ctx)
     strmap_free(locals);
 }
 
-/* Famiglie: riferimenti con la stessa punta. */
+/* %(upstream) e' una ref completa: due nomi brevi simili non bastano.
+ * La relazione da sola non prova una linea comune (es. push divergente).
+ * In presenza di piu' locali con lo stesso upstream preferiamo l'omonimo.
+ * Senza tracking esplicito, solo un remoto omonimo univoco e allineato
+ * puo' rappresentare la stessa linea (deduzione, non certezza). */
+static void tracking_tips(Ctx *ctx, size_t *tips)
+{
+    History *h = ctx->out;
+    StrMap *remote_refs = strmap_new();
+    size_t *local = xmalloc((h->branch_count + 1) * sizeof *local);
+    size_t *matches = xcalloc(h->branch_count + 1, sizeof *matches);
+    bool *local_tip = xcalloc(ctx->d->commit_count + 1, sizeof *local_tip);
+    for (size_t i = 0; i < h->branch_count; ++i) {
+        BranchNode *b = &h->branches[i];
+        tips[i] = b->tip_pos;
+        local[i] = NO_POS;
+        const GitRef *r = &ctx->d->refs[b->ref_index];
+        if (b->is_remote) {
+            if (r->full_name)
+                strmap_put(remote_refs, r->full_name, (void *)(uintptr_t)(i + 1));
+            void *v = strmap_get(ctx->name_map, b->canonical);
+            if (v)
+                matches[(size_t)(uintptr_t)v - 1]++;
+        } else if (tips[i] != NO_POS)
+            local_tip[tips[i]] = true;
+    }
+    for (size_t i = 0; i < h->branch_count; ++i) {
+        BranchNode *b = &h->branches[i];
+        const char *up = ctx->d->refs[b->ref_index].upstream;
+        if (b->is_remote || !up || tips[i] == NO_POS) continue;
+        void *v = strmap_get(remote_refs, up);
+        if (!v) continue;
+        size_t j = (size_t)(uintptr_t)v - 1;
+        const BranchNode *r = &h->branches[j];
+        if (!strcmp(r->canonical, b->name))
+            local[j] = i;
+        else if (!r->is_long_lived && !strmap_get(ctx->name_map, r->canonical))
+            local[j] = local[j] == NO_POS ? i : h->branch_count;
+    }
+    for (size_t j = 0; j < h->branch_count; ++j) {
+        BranchNode *remote = &h->branches[j];
+        if (!remote->is_remote || remote->is_long_lived || tips[j] == NO_POS)
+            continue;
+        size_t i = local[j];
+        if (i == NO_POS) {
+            void *v = strmap_get(ctx->name_map, remote->canonical);
+            if (!v) continue;
+            i = (size_t)(uintptr_t)v - 1;
+            const BranchNode *b = &h->branches[i];
+            if (b->is_remote || matches[i] != 1 || ctx->d->refs[b->ref_index].upstream)
+                continue;
+            /* La punta coincide con un altro locale: preserva gli alias
+             * reali invece di dedurre un tracking dal solo nome. */
+            if (tips[i] != tips[j] && local_tip[tips[j]])
+                continue;
+        }
+        if (i >= h->branch_count || tips[i] == NO_POS) continue;
+        size_t newer = tips[i] < tips[j] ? tips[i] : tips[j];
+        size_t older = tips[i] < tips[j] ? tips[j] : tips[i];
+        size_t cur = newer;
+        while (cur < older) cur = first_parent(ctx, cur);
+        if (cur != older) continue;
+        tips[i] = tips[j] = newer;
+        remote->lane_anchor = h->branches[i].name;
+    }
+    free(local_tip);
+    free(matches);
+    free(local);
+    strmap_free(remote_refs);
+}
+
+/* Gli alias dipendono sempre dalle punte reali, anche quando il tracking
+ * sposta la punta usata per la genealogia. head viene poi riusato. */
+static void build_aliases(History *h, size_t *head)
+{
+    size_t *next = xmalloc((h->branch_count + 1) * sizeof *next);
+    for (size_t i = 0; i < h->branch_count; ++i) {
+        size_t tip = h->branches[i].tip_pos;
+        if (tip == NO_POS) continue;
+        next[i] = head[tip];
+        head[tip] = i;
+    }
+    for (size_t i = 0; i < h->branch_count; ++i) {
+        BranchNode *b = &h->branches[i];
+        if (b->tip_pos == NO_POS) continue;
+        size_t first = head[b->tip_pos];
+        if (next[first] == NO_POS) continue;
+        size_t count = 0;
+        for (size_t j = first; j != NO_POS; j = next[j])
+            ++count;
+        b->alias_members = xmalloc((count - 1) * sizeof(char *));
+        for (size_t j = first; j != NO_POS; j = next[j])
+            if (j != i)
+                b->alias_members[b->alias_count++] = xstrdup(h->branches[j].name);
+        qsort(b->alias_members, b->alias_count, sizeof(char *), cmp_str_ptr);
+    }
+    free(next);
+}
+
+/* La punta usata per la genealogia non sostituisce la punta del ref. */
 static void build_families(Ctx *ctx)
 {
     size_t n = ctx->d->commit_count;
@@ -362,9 +440,14 @@ static void build_families(Ctx *ctx)
     size_t *fam_of_tip = xmalloc((n ? n : 1) * sizeof(size_t));
     for (size_t i = 0; i < n; i++)
         fam_of_tip[i] = NO_POS;
+    build_aliases(ctx->out, fam_of_tip);
+    for (size_t i = 0; i < n; i++)
+        fam_of_tip[i] = NO_POS;
 
+    size_t *tips = xmalloc((b + 1) * sizeof *tips);
+    tracking_tips(ctx, tips);
     for (size_t i = 0; i < b; i++) {
-        size_t tip = ctx->out->branches[i].tip_pos;
+        size_t tip = tips[i];
         size_t fi;
         if (tip != NO_POS) {
             fi = fam_of_tip[tip];
@@ -383,19 +466,31 @@ static void build_families(Ctx *ctx)
         ctx->node_family[i] = fi;
     }
     free(fam_of_tip);
+    free(tips);
 
     for (size_t fi = 0; fi < ctx->family_count; fi++) {
         Family *fam = &ctx->families[fi];
         fam->rep_node = fam->nodes[0];
         for (size_t k = 0; k < fam->node_count; k++) {
             size_t node = fam->nodes[k];
-            if (!node_at(ctx, node)->is_remote && node_at(ctx, fam->rep_node)->is_remote)
-                fam->rep_node = node; /* il rappresentante e' il branch locale */
+            const BranchNode *candidate = node_at(ctx, node);
+            const BranchNode *current = node_at(ctx, fam->rep_node);
+            if ((candidate->is_long_lived && (!current->is_long_lived ||
+                 candidate->long_lived_rank < current->long_lived_rank)) ||
+                (candidate->long_lived_rank == current->long_lived_rank &&
+                 !candidate->is_remote && current->is_remote))
+                fam->rep_node = node;
         }
-        /* Il tronco e' deciso dal rappresentante: una famiglia che contiene un
-         * long-lived "in coda" (per esempio uno specchio remoto) non promuove
-         * il branch locale a tronco. */
+        /* Un alias alfabeticamente precedente non puo' nascondere il tronco. */
         const BranchNode *rep = node_at(ctx, fam->rep_node);
+        fam->ahead_node = NO_POS;
+        if (rep->tip_pos != fam->tip_idx) {
+            for (size_t k = 0; k < fam->node_count; ++k) {
+                const BranchNode *m = node_at(ctx, fam->nodes[k]);
+                if (m->lane_anchor == rep->name && m->tip_pos == fam->tip_idx)
+                    fam->ahead_node = fam->nodes[k];
+            }
+        }
         fam->ll_rank = rep->long_lived_rank;
         fam->trunk = rep->is_long_lived;
         fam->f = NO_POS;
@@ -442,10 +537,8 @@ static void build_family_order(Ctx *ctx)
  *   nessun'altra famiglia raggiunge; se la famiglia non ha commit proprio
  *   (fast-forward, specchio lontano, alias) non ha nemmeno una base: fork
  *   assente, resta il fallback sui contenitori.
- * - figli: X e' figlio di b se f(X) sta sulla catena di b e X e' piu' recente
- *   di b. E' la relazione che evita di scambiare un ramo con il proprio figlio
- *   e risolve il caso dei due rami nati dallo stesso commit (il piu' vecchio
- *   dei due e' il padre dell'altro).
+ * - figli: si escludono le diramazioni interne alla catena di b; in caso
+ *   di biforcazione sullo stesso commit si mantiene l'ambiguita'.
  *
  * Il resto (quali famiglie stanno su un commit, quindi i candidati) e' costruito
  * con due passate sulle catene: la prima conta, la seconda riempisce.
@@ -724,7 +817,7 @@ static bool peer_is_parent(const Ctx *ctx, size_t b, size_t c, size_t x, uint32_
 
 /* Primo commit proprio di ciascuna famiglia: il piu' vecchio della sua regione
  * propria, cioe' quello subito sopra il punto di diramazione (serve per ordinare
- * i figli nel layout e per il suggerimento fra candidati).
+ * i figli nel layout).
  *
  * Un commit e' proprio se nessun'altra famiglia lo raggiunge, oppure se le
  * famiglie che lo raggiungono stanno dentro b (figli e discendenti: b esiste
@@ -776,16 +869,8 @@ static void compute_first_own(Ctx *ctx)
  * nessun plausibile padre (per esempio b e' una continuazione di X: la
  * condivisione e' con un ramo che si e' staccato da b) la discesa continua.
  *
- * Eccezione: se il primo punto e' tutto di fratelli (famiglie nate lo stesso
- * commit) e b e' il piu' antico del gruppo (primo commit proprio piu' vecchio
- * di tutti i fratelli, strettamente: a parita' di data il nome non decide,
- * perche' il modello non deve dipendere dai nomi), la discesa continua sotto il
- * punto finche' non trova il primo antenato non fratello (il tronco da cui il
- * gruppo si e' staccato, o il primo punto dove altre famiglie sono plausibili
- * padri). Quelle famiglie finiscono in coda ai candidati: sono elencate e una
- * puo' diventare il padre suggerito, ma non decidono lo stato (il ramo resta
- * ambiguo: potrebbe essere figlio di un fratello). Il punto di diramazione resta
- * quello del gruppo. Senza antenato sotto il punto il modello non cambia.
+ * Se il bivio e' ambiguo si accoda il tronco comune a tutti i fratelli.
+ * Questo non cambia il punto di diramazione osservato.
  *
  * Scrive il punto scelto in fam->fork_dec (NO_POS se nessuno) e i candidati in
  * fam->cand; la lista e' libera e va liberata da chi chiama. */
@@ -808,7 +893,6 @@ static void collect_candidates(Ctx *ctx, size_t bi)
     /* la punta di b non e' mai il suo punto di diramazione: b non e' nato da
      * se stesso (e la punta e' per definizione sua) */
     mark_chain(ctx, bi);
-    int64_t data_b = date_at(ctx, b->first_own);
     bool sotto_fratelli = false; /* discesa sotto il punto di un gruppo */
     for (size_t cur = first_parent(ctx, b->tip_idx); cur != NO_POS;
          cur = first_parent(ctx, cur)) {
@@ -829,7 +913,7 @@ static void collect_candidates(Ctx *ctx, size_t bi)
             b->cand[b->cand_count++] = ctx->trunk_at[cur];
             return;
         }
-        if (peers_at(ctx, cur) < 2)
+        if (sotto_fratelli || peers_at(ctx, cur) < 2)
             continue;
         const size_t *peers = peers_at_list(ctx, cur);
         size_t count = peers_at(ctx, cur);
@@ -842,34 +926,19 @@ static void collect_candidates(Ctx *ctx, size_t bi)
             free(vivi);
             continue;
         }
-        if (sotto_fratelli) {
-            /* il primo punto non fratello sotto il gruppo: le famiglie che ci
-             * stanno diventano antenati in coda ai candidati */
-            b->cand = xrealloc(b->cand, (b->cand_count + n) * sizeof(size_t));
-            for (size_t k = 0; k < n; k++)
-                b->cand[b->cand_count++] = vivi[k];
-            free(vivi);
-            return;
-        }
-        /* primo punto trovato: se e' tutto fratelli e b e' il piu' antico del
-         * gruppo per data, la discesa continua sotto il punto alla ricerca del
-         * primo antenato non fratello */
-        bool tutti_fratelli = true;
-        bool piu_antico = true;
-        for (size_t k = 0; k < n; k++) {
-            const Family *c = &ctx->families[vivi[k]];
-            if (c->f != cur)
-                tutti_fratelli = false;
-            int64_t quando = (c->first_own != NO_POS) ? date_at(ctx, c->first_own)
-                                                      : date_at(ctx, c->tip_idx);
-            if (quando <= data_b)
-                piu_antico = false;
-        }
         b->fork_dec = cur;
         b->cand = vivi;
         b->cand_count = n;
         b->fork_cand = n;
-        if (tutti_fratelli && piu_antico) {
+        bool siblings = n > 1, tip = false;
+        size_t integrated = 0;
+        for (size_t k = 0; k < n; ++k) {
+            const Family *peer = &ctx->families[vivi[k]];
+            if (peer->f == cur) siblings = true;
+            if (peer->tip_idx == cur) tip = true;
+            if (bitset_test(peer->reach, b->tip_idx)) ++integrated;
+        }
+        if (siblings && !tip && integrated != 1) {
             sotto_fratelli = true;
             continue; /* scende a cercare il primo antenato non fratello */
         }
@@ -967,6 +1036,8 @@ static void set_node_candidates(Ctx *ctx, BranchNode *n, const Family *fam)
  * (alias veri, es. amb1/amb2/ambbase) la scelta resta ambigua. */
 static const char *family_local_name(const Ctx *ctx, const Family *fam)
 {
+    if (fam->trunk)
+        return node_at(ctx, fam->rep_node)->name;
     const char *name = NULL;
     for (size_t k = 0; k < fam->node_count; k++) {
         const BranchNode *n = node_at(ctx, fam->nodes[k]);
@@ -1120,8 +1191,7 @@ static void deduce(Ctx *ctx, size_t fi, Deduction *d)
              *     con le regole seguenti);
              *  3. fratelli nati dallo stesso punto: sempre ambigui, anche se
              *     il candidato e' uno solo (regola dei fratelli, dichiarata e
-             *     testata sui casi mk3). Un tronco in coda ai candidati (l'antenato
-             *     non fratello del ramo piu' antico del gruppo) non decide:
+             *     testata sui casi mk3). Un tronco in coda ai candidati non decide:
              *     il ramo potrebbe essere figlio di un fratello;
              *  4. se resta un solo candidato e NON e' nato dallo stesso punto
              *     di diramazione, e' il padre "dedotto"; un tronco fra i
@@ -1132,7 +1202,7 @@ static void deduce(Ctx *ctx, size_t fi, Deduction *d)
              *     come tratteggiato finche' [parents] non dichiara il padre). */
             /* i fratelli (candidati nati dallo stesso punto) rendono il caso
              * ambiguo: contano solo i candidati sul punto, non gli antenati
-             * accodati sotto il punto dal ramo piu' antico del gruppo */
+             * accodati sotto il punto */
             bool fratelli = false;
             for (size_t k = 0; k < b->fork_cand; k++)
                 if (ctx->families[b->cand[k]].f == b->fork_dec)
@@ -1175,7 +1245,7 @@ static void deduce(Ctx *ctx, size_t fi, Deduction *d)
                 if (merge_count == 1)
                     chosen = merge_cand;
             }
-            if (chosen == NO_POS && !fratelli)
+            if (chosen == NO_POS && !fratelli && b->cand_count == b->fork_cand)
                 chosen = trunk_among(ctx, b);
             if (chosen == NO_POS && b->cand_count == 1 && !fratelli)
                 chosen = b->cand[0]; /* un solo candidato: e' il padre dedotto */
@@ -1243,170 +1313,13 @@ static void deduce(Ctx *ctx, size_t fi, Deduction *d)
                     append_note(&mot,
                                 "piu' candidati hanno integrato questo branch "
                                 "con un merge: la struttura non distingue");
-                /* Suggerimento fra i candidati: il piu' vecchio, perche' la
-                 * struttura non distingue e di solito il padre e' quello su cui
-                 * gli altri sono nati. Non e' un fatto dedotto: [parents]
-                 * dichiara il padre vero.
-                 *
-                 * Solo i candidati piu' antichi di questo ramo sono suggeriti:
-                 * l'eta' conta (data del primo commit proprio dopo il fork, a
-                 * parita' il nome) e il confronto con il ramo stesso rende il
-                 * suggerimento decrescente nell'ordine (data, nome), quindi la
-                 * catena dei padri suggeriti non puo' chiudere in ciclo ed e'
-                 * deterministica. Gli antenati non fratelli in coda (il ramo
-                 * piu' antico di un gruppo di fratelli li ha sotto il punto di
-                 * diramazione) sono considerati solo se nessun fratello e'
-                 * eleggibile: vedi sotto. */
-                int64_t self_date = (b->first_own != NO_POS)
-                                        ? date_at(ctx, b->first_own)
-                                        : date_at(ctx, b->tip_idx);
-                const char *self_name =
-                    ctx->out->branches[b->rep_node].name;
-                size_t best = NO_POS;
-                int64_t best_date = 0;
-                const char *best_name = NULL;
-                bool name_tie = false;
-                for (size_t k = 0; k < b->fork_cand; k++) {
-                    const Family *c = &ctx->families[b->cand[k]];
-                    int64_t when = (c->first_own != NO_POS) ? date_at(ctx, c->first_own)
-                                                             : date_at(ctx, c->tip_idx);
-                    const char *cname =
-                        ctx->out->branches[c->rep_node].name;
-                    /* eleggibile solo se piu' antico di b (o, a parita' di
-                     * data, col nome minore: spareggio dichiarato) */
-                    bool valido;
-                    if (when != self_date)
-                        valido = (when < self_date);
-                    else
-                        valido = (strcmp(cname, self_name) < 0);
-                    if (!valido)
-                        continue;
-                    bool meglio;
-                    if (best == NO_POS) {
-                        meglio = true;
-                    } else if (when != best_date) {
-                        meglio = (when < best_date);
-                        if (!meglio)
-                            continue;
-                        name_tie = false;
-                    } else {
-                        int cmp = strcmp(cname, best_name);
-                        if (cmp < 0) {
-                            meglio = true;
-                        } else {
-                            meglio = false;
-                            if (cmp == 0)
-                                continue;
-                        }
-                        name_tie = true;
-                    }
-                    if (meglio) {
-                        best = b->cand[k];
-                        best_date = when;
-                        best_name = cname;
-                    }
-                }
-                if (best != NO_POS) {
-                    const char *sug = family_local_name(ctx, &ctx->families[best]);
-                    if (!sug)
-                        sug = ctx->out->branches[ctx->families[best].rep_node].name;
-                    d->suggested = xstrdup(sug);
-                    if (name_tie)
-                        d->basis = SUGGESTION_NAME_TIE;
-                    else
-                        d->basis = SUGGESTION_DATE;
-                    append_note(&mot, name_tie
-                                              ? "padre suggerito per nome, a parita' di data"
-                                              : "padre suggerito per data, poco affidabile con rebase");
-                    sb_appendf(&mot, ": '%s'", d->suggested);
-                } else if (b->cand_count > b->fork_cand) {
-                    /* Nessun fratello piu' vecchio: il ramo e' il piu' antico
-                     * del gruppo e sotto il punto di diramazione e' stato
-                     * trovato il primo antenato non fratello (il ramo da cui
-                     * il gruppo si e' staccato). Quello diventa il suggerito:
-                     * il ramo resta ambiguo (un fratello potrebbe essere il
-                     * vero padre), ma non resta senza puntamento. Un tronco si
-                     * puo' suggerire sempre (non ha suggeritori propri, la
-                     * catena finisce li'); un antenato non tronco solo se e'
-                     * piu' antico di b nell'ordine (data, nome): e' lo stesso
-                     * ordine decrescente usato per i fratelli, quindi la catena
-                     * dei suggeriti continua a scendere e non puo' chiudere in
-                     * ciclo, nemmeno con date bugiarde. */
-                    size_t best_a = NO_POS;
-                    int64_t best_a_date = 0;
-                    const char *best_a_name = NULL;
-                    bool a_tie = false;
-                    for (size_t k = b->fork_cand; k < b->cand_count; k++) {
-                        const Family *c = &ctx->families[b->cand[k]];
-                        int64_t quando = (c->first_own != NO_POS)
-                                             ? date_at(ctx, c->first_own)
-                                             : date_at(ctx, c->tip_idx);
-                        const char *cn =
-                            ctx->out->branches[c->rep_node].name;
-                        if (!c->trunk) {
-                            bool valido;
-                            if (quando != self_date)
-                                valido = (quando < self_date);
-                            else
-                                valido = (strcmp(cn, self_name) < 0);
-                            if (!valido)
-                                continue;
-                        }
-                        bool meglio;
-                        if (best_a == NO_POS) {
-                            meglio = true;
-                        } else if (quando != best_a_date) {
-                            meglio = (quando < best_a_date);
-                            if (!meglio)
-                                continue;
-                            a_tie = false;
-                        } else {
-                            int cmp = strcmp(cn, best_a_name);
-                            if (cmp < 0) {
-                                meglio = true;
-                            } else {
-                                meglio = false;
-                                if (cmp == 0)
-                                    continue;
-                            }
-                            a_tie = true;
-                        }
-                        if (meglio) {
-                            best_a = b->cand[k];
-                            best_a_date = quando;
-                            best_a_name = cn;
-                        }
-                    }
-                    if (best_a == NO_POS) {
-                        append_note(&mot,
-                                    "nessun padre suggerito: il ramo e' il piu' "
-                                    "antico della diramazione; il padre si "
-                                    "dichiara in [parents]");
-                    } else {
-                        const char *sug =
-                            family_local_name(ctx, &ctx->families[best_a]);
-                        if (!sug)
-                            sug = ctx->out->branches[ctx->families[best_a].rep_node].name;
-                        d->suggested = xstrdup(sug);
-                        char nota[512];
-                        if (a_tie) {
-                            d->basis = SUGGESTION_NAME_TIE;
-                            snprintf(nota, sizeof nota,
-                                     "nessun fratello piu' vecchio: padre suggerito "
-                                     "per nome, a parita' di data: '%s'",
-                                     d->suggested);
-                        } else {
-                            d->basis = SUGGESTION_ANCESTOR;
-                            snprintf(nota, sizeof nota,
-                                     "nessun fratello piu' vecchio: padre suggerito '%s'",
-                                     d->suggested);
-                        }
-                        append_note(&mot, nota);
-                    }
+                size_t root = trunk_among(ctx, b);
+                if (root != NO_POS) {
+                    d->suggested = xstrdup(node_at(ctx, ctx->families[root].rep_node)->name);
+                    d->basis = SUGGESTION_ANCESTOR;
+                    sb_appendf(&mot, "; tratto condiviso, tronco comune: '%s'", d->suggested);
                 } else {
-                    append_note(&mot,
-                                "nessun padre suggerito: il ramo e' il piu' antico "
-                                "della diramazione; il padre si dichiara in [parents]");
+                    append_note(&mot, "nessun padre suggerito: dichiararlo in [parents]");
                 }
             }
         }
@@ -1423,45 +1336,13 @@ static void deduction_free(Deduction *d)
 
 /* ---------- assegnazione ---------- */
 
-/* Alias: gli altri riferimenti con la stessa punta, in ordine alfabetico. */
-static void set_alias_members(Ctx *ctx, const Family *fam, size_t self, BranchNode *n)
+static void append_alias_note(const BranchNode *n, StrBuf *mot)
 {
-    if (fam->node_count < 2)
+    if (!n->alias_count)
         return;
-    n->alias_members = xmalloc((fam->node_count - 1) * sizeof(char *));
-    n->alias_count = 0;
-    for (size_t k = 0; k < fam->node_count; k++) {
-        size_t other = fam->nodes[k];
-        if (other == self)
-            continue;
-        n->alias_members[n->alias_count++] =
-            xstrdup(ctx->out->branches[other].name);
-    }
-    qsort(n->alias_members, n->alias_count, sizeof(char *), cmp_str_ptr);
-}
-
-static void append_alias_note(Ctx *ctx, const Family *fam, size_t self, StrBuf *mot)
-{
-    if (fam->node_count < 2)
-        return;
-    StrBuf nomi;
-    sb_init(&nomi);
-    bool first = true;
-    for (size_t k = 0; k < fam->node_count; k++) {
-        size_t other = fam->nodes[k];
-        if (other == self)
-            continue;
-        if (!first)
-            sb_append(&nomi, ", ");
-        first = false;
-        sb_appendf(&nomi, "'%s'", ctx->out->branches[other].name);
-    }
-    char nota[512];
-    snprintf(nota, sizeof nota,
-             "stessa punta di %s (stesso padre dedotto; il nome interno e' ambiguo)",
-             nomi.data ? nomi.data : "");
-    sb_free(&nomi);
-    append_note(mot, nota);
+    append_note(mot, "stessa punta di ");
+    for (size_t k = 0; k < n->alias_count; k++)
+        sb_appendf(mot, "%s'%s'", k ? ", " : "", n->alias_members[k]);
 }
 
 static void assign_family(Ctx *ctx, size_t fi)
@@ -1479,8 +1360,17 @@ static void assign_family(Ctx *ctx, size_t fi)
     for (size_t k = 0; k < fam->node_count; k++) {
         size_t node = fam->nodes[k];
         BranchNode *n = &out->branches[node];
-        set_alias_members(ctx, fam, node, n);
-
+        if (n->lane_anchor && !n->mirror_of) {
+            size_t li = history_find_branch(out, n->lane_anchor);
+            const GitRef *local = &ctx->d->refs[out->branches[li].ref_index];
+            if (local->upstream)
+                set_parent(n, n->lane_anchor, PARENT_CERTAIN,
+                           "upstream configurato sulla stessa catena dei primi genitori");
+            else
+                set_parent(n, n->lane_anchor, PARENT_DEDUCED,
+                           "remoto omonimo sulla stessa catena dei primi genitori");
+            continue;
+        }
         /* specchio provato da Git: stesso nome canonico e stesso commit */
         if (n->mirror_of) {
             char mot[512];
@@ -1503,7 +1393,7 @@ static void assign_family(Ctx *ctx, size_t fi)
             StrBuf mot;
             sb_init(&mot);
             sb_append(&mot, "tronco long-lived (configurazione): padre non dedotto");
-            append_alias_note(ctx, fam, node, &mot);
+            append_alias_note(n, &mot);
             set_parent(n, NULL, PARENT_NONE, mot.data);
             set_suggestion(n, NULL, SUGGESTION_NONE);
             sb_free(&mot);
@@ -1539,14 +1429,23 @@ static void assign_family(Ctx *ctx, size_t fi)
             sb_appendf(&mot, "override da graph.cfg: padre '%s'", ov_parent);
             if (ov_note[0])
                 append_note(&mot, ov_note);
-            append_alias_note(ctx, fam, node, &mot);
+            append_alias_note(n, &mot);
             set_parent(n, ov_parent, PARENT_CONFIGURED, mot.data);
             set_suggestion(n, NULL, SUGGESTION_NONE);
+        } else if (fam->tip_idx != NO_POS && ctx->trunk_at[fam->tip_idx] != NO_POS &&
+                   (!fam->trunk || node != fam->rep_node)) {
+            const Family *trunk = &ctx->families[ctx->trunk_at[n->tip_pos]];
+            n->lane_anchor = node_at(ctx, trunk->rep_node)->name;
+            clear_lineage(n);
+            clear_candidates(n);
+            sb_appendf(&mot, "punta sulla catena di '%s': solo etichetta", n->lane_anchor);
+            append_alias_note(n, &mot);
+            set_parent(n, n->lane_anchor, PARENT_DEDUCED, mot.data);
         } else {
             sb_append(&mot, d.motivation ? d.motivation : "");
             if (ov_note[0])
                 append_note(&mot, ov_note);
-            append_alias_note(ctx, fam, node, &mot);
+            append_alias_note(n, &mot);
             set_parent(n, d.parent, d.state, mot.data);
             set_suggestion(n, d.suggested, d.basis);
             if (d.state == PARENT_NONE && fam->tip_idx != NO_POS)
@@ -1560,9 +1459,9 @@ static void assign_family(Ctx *ctx, size_t fi)
 /* ---------- proprietario dei commit ---------- */
 
 /* Ordine di reclamo delle famiglie: i tronchi per primi (nell'ordine di
- * [long-lived]), poi un padre prima dei figli; fra fratelli prima il ramo
- * nato prima (primo commit proprio piu' vecchio, cioe' posizione maggiore nel
- * log). Chiavi solo strutturali: i nomi non entrano. */
+ * [long-lived]), poi un padre prima dei figli. Fra fratelli disegna il tratto
+ * comune nella corsia gia' integrata nel tronco, poi usa l'ordine topologico.
+ * La scelta della corsia non stabilisce il padre. */
 static const Ctx *g_owner_ctx;
 
 static size_t owner_birth(const Family *f)
@@ -1580,6 +1479,8 @@ static int cmp_claim_order(const void *pa, const void *pb)
         return fa->trunk ? -1 : 1;
     if (fa->trunk && fa->ll_rank != fb->ll_rank)
         return fa->ll_rank < fb->ll_rank ? -1 : 1;
+    if (fa->merged_into_trunk != fb->merged_into_trunk)
+        return fa->merged_into_trunk ? -1 : 1;
     size_t ba = owner_birth(fa);
     size_t bb = owner_birth(fb);
     if (ba != bb)
@@ -1594,6 +1495,8 @@ static int cmp_claim_order(const void *pa, const void *pb)
 static size_t family_parent_family(const Ctx *ctx, size_t f)
 {
     const Family *fam = &ctx->families[f];
+    if (fam->trunk)
+        return NO_POS;
     for (size_t k = 0; k < fam->node_count; k++) {
         const BranchNode *m = node_at(ctx, fam->nodes[k]);
         if (!m->parent)
@@ -1621,11 +1524,18 @@ static void claim_chain(Ctx *ctx, size_t f)
     if (fam->tip_idx == NO_POS)
         return;
     size_t owner = fam->rep_node;
+    size_t local_tip = node_at(ctx, owner)->tip_pos;
+    /* Una linea di tracking puo' iniziare con commit ancora assenti in
+     * locale. Attribuirli al locale falserebbe i dettagli di quei commit. */
+    if (fam->ahead_node != NO_POS)
+        owner = fam->ahead_node;
     for (size_t cur = fam->tip_idx; cur != NO_POS; cur = first_parent(ctx, cur)) {
         if (cur >= ctx->d->commit_count)
             break;
         if (ctx->out->commit_owner[cur] != NO_POS)
             break;
+        if (cur == local_tip)
+            owner = fam->rep_node;
         ctx->out->commit_owner[cur] = owner;
     }
 }
@@ -1667,6 +1577,10 @@ static void compute_owners(Ctx *ctx)
     size_t root_count = 0;
     for (size_t f = 0; f < fc; f++) {
         parent[f] = family_parent_family(ctx, f);
+        if (parent[f] != NO_POS && ctx->families[parent[f]].trunk &&
+            ctx->families[f].tip_idx < cc)
+            ctx->families[f].merged_into_trunk =
+                bitset_test(ctx->families[parent[f]].reach, ctx->families[f].tip_idx);
         if (parent[f] == NO_POS)
             roots[root_count++] = f;
         else
@@ -1751,6 +1665,56 @@ static void compute_owners(Ctx *ctx)
     free(all);
 }
 
+/* Una corsia e' necessaria anche quando la proprieta' non e' deducibile.
+ * Segnala il tratto conteso, fermandoti al primo tronco. Un override che
+ * risolve la biforcazione ha precedenza sul suggerimento automatico. */
+static void mark_shared(Ctx *ctx)
+{
+    History *h = ctx->out;
+    h->shared = xcalloc(ctx->d->commit_count + 1, sizeof(bool));
+    for (size_t i = 0; i < ctx->family_count; ++i) {
+        const Family *fam = &ctx->families[i];
+        const BranchNode *b = node_at(ctx, fam->rep_node);
+        if (b->state != PARENT_AMBIGUOUS || fam->fork_dec == NO_POS) continue;
+        bool unresolved = false;
+        for (size_t j = 0; j < fam->fork_cand; ++j) {
+            const Family *peer = &ctx->families[fam->cand[j]];
+            const BranchNode *other = node_at(ctx, peer->rep_node);
+            if (other->state == PARENT_AMBIGUOUS && peer->fork_dec == fam->fork_dec)
+                unresolved = true;
+        }
+        if (!unresolved) continue;
+        for (size_t c = fam->fork_dec; c != NO_POS && ctx->trunk_at[c] == NO_POS &&
+             !h->shared[c]; c = first_parent(ctx, c))
+            h->shared[c] = true;
+    }
+}
+
+/* Un messaggio di merge e' testo libero, mai un riferimento Git. Mostra
+ * l'indizio solo sulla catena anonima del secondo genitore del merge. */
+static void merge_hints(Ctx *ctx)
+{
+    History *h = ctx->out;
+    size_t count = ctx->d->commit_count;
+    h->merge_hint = xcalloc(count + 1, sizeof(char *));
+    const char prefix[] = "Merge branch '";
+    for (size_t i = 0; i < count; ++i) {
+        const GitCommit *c = &ctx->d->commits[i];
+        if (c->parent_count != 2 || !c->message ||
+            strncmp(c->message, prefix, sizeof prefix - 1)) continue;
+        const char *name = c->message + sizeof prefix - 1;
+        size_t len = strcspn(name, "'\r\n");
+        if (!len || name[len] != '\'' || len > 1024) continue;
+        char *hint = xstrndup(name, len);
+        if (config_refname_syntax_ok(hint)) {
+            for (size_t p = c->parent_idx[1]; p < count && h->commit_owner[p] == NO_POS &&
+                 !h->merge_hint[p]; p = first_parent(ctx, p))
+                h->merge_hint[p] = xstrdup(hint);
+        }
+        free(hint);
+    }
+}
+
 /* ---------- API pubblica ---------- */
 
 size_t history_find_branch(const History *h, const char *name)
@@ -1762,11 +1726,10 @@ size_t history_find_branch(const History *h, const char *name)
     return (size_t)-1;
 }
 
-/* Rompe gli eventuali cicli di paternita' (possibili con override
- * incoerenti). Per ogni ciclo il nodo col nome minore diventa ambiguo: non si
- * inventa un padre per una relazione circolare.
+/* Rompe gli eventuali cicli fra configurazione, deduzioni e suggerimenti.
+ * A parita' di stato perde il padre il nodo col nome minore.
  *
-* Ogni passo usa la mappa nome->nodo (O(1)) e la memoizzazione dei nodi gia'
+ * Ogni passo usa la mappa nome->nodo (O(1)) e la memoizzazione dei nodi gia'
  * verificati senza ciclo: su un grafo aciclico il costo totale e' lineare nei
  * riferimenti, non quadratico nei nomi. */
 static void break_parent_cycles(History *out, StrMap *name_map)
@@ -1780,27 +1743,31 @@ static void break_parent_cycles(History *out, StrMap *name_map)
 
     for (size_t guard = 0; guard <= b; guard++) {
         bool found = false;
+        memset(safe, 0, b);
         for (size_t i = 0; i < b && !found; i++) {
-            if (!out->branches[i].parent)
+            if (safe[i])
                 continue;
             size_t len = 0;
             size_t cur = i;
             bool cycle = false;
             for (size_t step = 0; step <= b; step++) {
-                const char *pname = out->branches[cur].parent;
+                BranchNode *node = &out->branches[cur];
+                const char *pname = node->parent ? node->parent : node->suggested_parent;
                 if (!pname)
                     break;
+                safe[cur] = 2; /* in questo cammino */
+                path[len++] = cur;
                 void *v = strmap_get(name_map, pname);
                 if (!v)
                     break;
                 size_t p = (size_t)(uintptr_t)v - 1;
-                if (p == i) {
+                if (safe[p] == 2) {
+                    cur = p;
                     cycle = true;
                     break;
                 }
                 if (safe[p])
                     break; /* da li' in poi non ci sono cicli */
-                path[len++] = cur;
                 cur = p;
             }
             if (!cycle) {
@@ -1808,26 +1775,21 @@ static void break_parent_cycles(History *out, StrMap *name_map)
                     safe[path[k]] = 1;
                 continue;
             }
-            /* ciclo: il nodo col nome minore perde il padre */
-            size_t best = i;
-            cur = i;
-            for (size_t step = 0; step <= b; step++) {
-                if (strcmp(out->branches[cur].name, out->branches[best].name) < 0)
-                    best = cur;
-                const char *pname = out->branches[cur].parent;
-                if (!pname)
-                    break;
-                void *v = strmap_get(name_map, pname);
-                if (!v)
-                    break;
-                size_t p = (size_t)(uintptr_t)v - 1;
-                if (p == i)
-                    break;
-                cur = p;
+            /* Taglia l'arco piu' debole del solo ciclo, non il prefisso
+             * del cammino. Non sacrificare un override per un'ipotesi. */
+            size_t best = cur;
+            while (len) {
+                size_t j = path[--len];
+                BranchNode *a = &out->branches[j], *z = &out->branches[best];
+                if (a->state > z->state ||
+                    (a->state == z->state && strcmp(a->name, z->name) < 0))
+                    best = j;
+                if (j == cur) break;
             }
             BranchNode *bn = &out->branches[best];
             free(bn->parent);
             bn->parent = NULL;
+            set_suggestion(bn, NULL, SUGGESTION_NONE);
             bn->state = PARENT_AMBIGUOUS;
             bn->genealogy_undetermined = true;
             free(bn->motivation);
@@ -1883,6 +1845,8 @@ bool history_build(History *out, const GitData *data, const GraphConfig *cfg,
 
         break_parent_cycles(out, ctx.name_map);
         compute_owners(&ctx);
+        mark_shared(&ctx);
+        merge_hints(&ctx);
     }
 
     strmap_free(ctx.name_map);
@@ -1929,5 +1893,11 @@ void history_free(History *h)
     }
     free(h->branches);
     free(h->commit_owner);
+    free(h->shared);
+    if (h->merge_hint) {
+        for (size_t i = 0; i < h->data->commit_count; ++i)
+            free(h->merge_hint[i]);
+        free(h->merge_hint);
+    }
     memset(h, 0, sizeof *h);
 }

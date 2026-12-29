@@ -132,6 +132,8 @@ add_test(NAME render COMMAND test_render "${GG_TEST_REPO}")
 set_tests_properties(render PROPERTIES FIXTURES_REQUIRED testrepo)
 
 add_test(NAME gui_search COMMAND test_gui_search)
+add_test(NAME graph_regressions COMMAND "${CMAKE_COMMAND}"
+    "-DDUMP=$<TARGET_FILE:gitgraph_dump>" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/graph_regressions.cmake")
 add_executable(test_repo_tools tests/test_repo_tools.c)
 target_link_libraries(test_repo_tools PRIVATE gg_core)
 add_test(NAME repo_tools COMMAND "${CMAKE_COMMAND}"

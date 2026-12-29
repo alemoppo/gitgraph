@@ -915,7 +915,7 @@ static bool ref_has_prefix(const char *name, size_t len, const char *prefix)
 static bool parse_refs(const StrBuf *raw, GitData *d, char *err, size_t err_size)
 {
     /* Una riga per ref, campi separati da NUL:
-     * refname, symref, objecttype, objectname, *objectname */
+     * refname, symref, objecttype, objectname, *objectname, upstream, *objecttype */
     size_t cap = 32;
     d->refs = xmalloc(cap * sizeof(GitRef));
     d->ref_count = 0;
@@ -926,10 +926,10 @@ static bool parse_refs(const StrBuf *raw, GitData *d, char *err, size_t err_size
         const char *line_end = memchr(p, '\n', (size_t)(end - p));
         if (!line_end)
             line_end = end;
-        const char *fields[5] = {NULL, NULL, NULL, NULL, NULL};
-        size_t lens[5] = {0, 0, 0, 0, 0};
+        const char *fields[7] = {0};
+        size_t lens[7] = {0};
         const char *q = p;
-        for (int f = 0; f < 5 && q <= line_end; f++) {
+        for (int f = 0; f < 7 && q <= line_end; f++) {
             fields[f] = q;
             const char *nul = memchr(q, '\0', (size_t)(line_end - q));
             if (!nul) {
@@ -988,6 +988,9 @@ static bool parse_refs(const StrBuf *raw, GitData *d, char *err, size_t err_size
             if (objtype_len == 3 && strncmp(objtype, "tag", 3) == 0) {
                 if (!peeled || peeled_len == 0 || !is_hex_hash(peeled, peeled_len))
                     continue;
+                if (!((lens[6] == 6 && !memcmp(fields[6], "commit", 6)) ||
+                      (lens[6] == 3 && !memcmp(fields[6], "tag", 3))))
+                    continue;
                 target = peeled;
                 target_len = peeled_len;
             } else if (objtype_len == 6 && strncmp(objtype, "commit", 6) == 0) {
@@ -1006,13 +1009,45 @@ static bool parse_refs(const StrBuf *raw, GitData *d, char *err, size_t err_size
         r->name = xstrndup(short_name, short_len);
         r->full_name = xstrndup(refname, refname_len);
         r->target = xstrndup(target, target_len);
-        if (kind == REF_TAG)
+        if (kind == REF_LOCAL_BRANCH && lens[5])
+            r->upstream = xstrndup(fields[5], lens[5]);
+        if (kind == REF_TAG) {
             r->tag_object = xstrndup(objname, objname_len);
+            /* *objectname rimuove un solo livello. Interroga Git per i
+             * soli tag annidati, mantenendo l'oggetto esterno per delete. */
+            if (lens[6] == 3 && !memcmp(fields[6], "tag", 3)) {
+                char revision[140];
+                snprintf(revision, sizeof revision, "%s^{commit}", r->tag_object);
+                const char *args[] = {"-C", d->repo_path, "rev-parse", "--verify", revision, NULL};
+                StrBuf so, se;
+                sb_init(&so);
+                sb_init(&se);
+                int code;
+                bool ok = run_git(args, &so, &se, &code, err, err_size);
+                sb_free(&se);
+                if (!ok) {
+                    sb_free(&so);
+                    return false;
+                }
+                if (so.len)
+                    strip_trailing_newlines(so.data);
+                if (code || !so.len || !is_hex_hash(so.data, strlen(so.data))) {
+                    /* Un tag annidato puo' anche terminare su un blob/tree. */
+                    sb_free(&so);
+                    free(r->name);
+                    free(r->full_name);
+                    free(r->target);
+                    free(r->tag_object);
+                    --d->ref_count;
+                    continue;
+                }
+                free(r->target);
+                r->target = so.data;
+            }
+        }
         r->kind = kind;
         r->is_head = false;
     }
-    (void)err;
-    (void)err_size;
     return true;
 }
 
@@ -1095,6 +1130,7 @@ static void free_partial(GitData *d)
         free(d->refs[i].full_name);
         free(d->refs[i].target);
         free(d->refs[i].tag_object);
+        free(d->refs[i].upstream);
     }
     free(d->refs);
     free(d->head_branch);
@@ -1179,7 +1215,7 @@ static bool load_data(GitData *out, const char *path, bool refs_only, char *err,
     {
         const char *args[] = {
             "-C", repo, "for-each-ref",
-            "--format=%(refname)%00%(symref)%00%(objecttype)%00%(objectname)%00%(*objectname)",
+            "--format=%(refname)%00%(symref)%00%(objecttype)%00%(objectname)%00%(*objectname)%00%(upstream)%00%(*objecttype)",
             "refs/heads", "refs/remotes", "refs/tags", NULL};
         sb_clear(&so);
         sb_clear(&se);
@@ -1207,6 +1243,7 @@ static bool load_data(GitData *out, const char *path, bool refs_only, char *err,
         args[n++] = "-C";
         args[n++] = repo;
         args[n++] = "log";
+        args[n++] = "--no-show-signature";
         args[n++] = "--branches";
         args[n++] = "--tags";
         args[n++] = "--remotes";
@@ -1357,7 +1394,8 @@ bool gitwatch_changed(GitWatch *w, const GitData *loaded)
     for (size_t i = 0; !changed && i < current.ref_count; ++i) {
         const GitRef *a = &current.refs[i], *b = &loaded->refs[i];
         changed = strcmp(a->full_name, b->full_name) || strcmp(a->target, b->target) ||
-                  !same_string(a->tag_object, b->tag_object);
+                  !same_string(a->tag_object, b->tag_object) ||
+                  !same_string(a->upstream, b->upstream);
     }
     gitdata_free(&current);
     return changed;

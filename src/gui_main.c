@@ -117,6 +117,7 @@ typedef struct {
 typedef struct {
     GitData data;
     GraphConfig cfg;
+    char config_notice[384];
     History hist;
     Layout lay;
     Render sc;
@@ -1025,8 +1026,10 @@ static bool app_open_repo(Model *m, App *app, SDL_Window *win, TTF_Font *font,
     return true;
 }
 
-static void load_config(const GitData *data, GraphConfig *cfg)
+static void load_config(Model *m)
 {
+    const GitData *data = &m->data;
+    GraphConfig *cfg = &m->cfg;
     size_t n = 0;
     ConfigBranch *branches =
         xmalloc((data->ref_count ? data->ref_count : 1) * sizeof(ConfigBranch));
@@ -1055,6 +1058,19 @@ static void load_config(const GitData *data, GraphConfig *cfg)
                 report.items[i].text);
     if (!ok)
         fprintf(stderr, "%s: configurazione ignorata\n", err);
+    if (report.count) {
+        size_t first = 0;
+        while (first + 1 < report.count && report.items[first].level != CONFIG_DIAG_ERROR)
+            ++first;
+        const char *description = report.items[first].text;
+        size_t path_len = strlen(cfg_path);
+        if (!strncmp(description, cfg_path, path_len))
+            description += path_len;
+        snprintf(m->config_notice, sizeof m->config_notice, "%s graph.cfg%s%s",
+                 ok ? "Avviso" : "Errore", *description == ':' ? "" : ": ", description);
+    } else if (!ok) {
+        SDL_strlcpy(m->config_notice, err, sizeof m->config_notice);
+    }
     free(cfg_path);
     config_report_free(&report);
     free(branches);
@@ -1067,7 +1083,7 @@ static bool model_load(Model *m, const char *repo, const GuiSettings *settings,
     memset(m, 0, sizeof *m);
     if (!gitdata_load(&m->data, repo, err, err_size))
         return false;
-    load_config(&m->data, &m->cfg);
+    load_config(m);
     if (!history_build(&m->hist, &m->data, &m->cfg, err, err_size)) {
         config_free(&m->cfg);
         gitdata_free(&m->data);
@@ -2308,7 +2324,7 @@ static void draw_status(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
              app->filter_branch < m->hist.branch_count)
         snprintf(filt, sizeof filt, "antenati: %s",
                  m->hist.branches[app->filter_branch].name);
-    char line[768];
+    char line[1200];
     const char *notice = app->notice;
     if (app->update)
         notice = app->job == JOB_HISTORY ? "Lettura cronologia file..." :
@@ -2317,9 +2333,10 @@ static void draw_status(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
     if (SDL_GetTicks() < app->copy_until)
         notice = app->copy_status;
     snprintf(line, sizeof line,
-             "%s%s%scommit visibili: %zu   corsie: %zu   filtro: %s   selezione: %s",
-             m->data.head_hash && !m->data.head_branch ? "DETACHED HEAD   |   " : "",
+             "%s%s%s%s%scommit visibili: %zu   corsie: %zu   filtro: %s   selezione: %s",
              notice, notice[0] ? "   |   " : "",
+             m->config_notice, m->config_notice[0] ? "   |   " : "",
+             m->data.head_hash && !m->data.head_branch ? "DETACHED HEAD   |   " : "",
              m->sc.dot_count, m->sc.lane_count, filt, sel);
     if (!font)
         return;

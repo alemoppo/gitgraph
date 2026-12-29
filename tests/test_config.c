@@ -908,12 +908,7 @@ static void test_end_to_end(void)
     CHECK(main_b->fork_hash == NULL && main_b->candidate_count == 0,
           "main: nessun fork ne' candidati");
 
-    /* branch1, senza l'ordine di nascita, e' ambiguo con branch2 (fratelli
-     * sul commit B2) e non ha piu' main come padre dedotto: main resta pero'
-     * fra i candidati come primo antenato non fratello sotto il punto (branch1
-     * e' il piu' antico della diramazione) e diventa il padre suggerito. Il
-     * resto del modello non cambia: branch2 resta ambiguo con suggerito per
-     * data branch1, come nel test core */
+    /* I due rami sul bivio B2 suggeriscono entrambi il tronco comune. */
     const BranchNode *b1 = branch_named(&hist, "branch1");
     REQUIRE(b1 != NULL, "branch1 assente");
     bool b1_c_b2 = false, b1_c_main = false;
@@ -946,9 +941,9 @@ static void test_end_to_end(void)
     REQUIRE(b2 != NULL, "branch2 assente");
     /* branch2 e' nato da B2, che sta sulla catena di branch1 e anche su quella
      * di sp: nessun padre e' dedotto, i candidati sono elencati e il
-     * suggerimento (per data) e' branch1. [parents] dichiara il padre vero. */
+     * suggerimento e' il tronco comune. [parents] dichiara il padre vero. */
     CHECK(b2->state == PARENT_AMBIGUOUS && b2->parent == NULL &&
-              b2->suggested_parent && strcmp(b2->suggested_parent, "branch1") == 0,
+              b2->suggested_parent && strcmp(b2->suggested_parent, "main") == 0,
           "branch2: ambiguo con suggerimento %s",
           b2->suggested_parent ? b2->suggested_parent : "-");
 
@@ -994,8 +989,7 @@ static void test_end_to_end(void)
  * separa niente e la riga si legge come se ci fosse un testo prima.
  *
  * Il caso e' reale: con "[long-lived] ff" la famiglia di ff diventa tronco,
- * quindi deduce non viene chiamata e la motivazione resta vuota; upstream/main
- * e' nella stessa famiglia e riceve solo la nota sugli alias. */
+ * upstream/main e' nella stessa famiglia e riceve anche la nota sugli alias. */
 static void test_motivation_separator(void)
 {
     char *cfg_path = config_path_in_repo(g_repo);
@@ -1050,13 +1044,11 @@ static void test_motivation_separator(void)
               mot);
     }
 
-    /* il caso concreto: la nota sugli alias e' l'unico testo, quindi non ha
-     * bisogno di separatore */
+    /* Un solo separatore fra l'ancoraggio al tronco e la nota sugli alias. */
     const BranchNode *um = branch_named(&hist, "upstream/main");
     REQUIRE(um != NULL, "upstream/main assente");
-    const char *atteso =
-        "stessa punta di 'ff' (stesso padre dedotto; il nome interno e' ambiguo)";
-    CHECK(um->motivation && strcmp(um->motivation, atteso) == 0,
+    const char *atteso = "punta sulla catena di 'ff': solo etichetta; stessa punta di 'ff'";
+    CHECK(um->motivation && !strcmp(um->motivation, atteso),
           "upstream/main: motivazione attesa \"%s\", trovata \"%s\"", atteso,
           um->motivation ? um->motivation : "-");
 

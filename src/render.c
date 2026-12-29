@@ -1075,8 +1075,12 @@ char *render_details_text(const GitData *data, const History *hist,
     } else if (lay && commit < lay->commit_count) {
         owner = lay->commits[commit].owner;
     }
-    if (owner == NO_IDX || !hist || owner >= hist->branch_count) {
+    if (hist && hist->shared && hist->shared[commit] && branch == NO_IDX) {
+        sb_append(&sb, "ramo: tratto condiviso\nstato: ambiguo\n");
+    } else if (owner == NO_IDX || !hist || owner >= hist->branch_count) {
         sb_append(&sb, "ramo: anonimo\n");
+        if (hist && hist->merge_hint && hist->merge_hint[commit])
+            sb_appendf(&sb, "motivo: nome dal messaggio di merge: %s\n", hist->merge_hint[commit]);
     } else {
         const BranchNode *b = &hist->branches[owner];
         sb_appendf(&sb, "ramo: %s  (padre: %s)\n", b->name,

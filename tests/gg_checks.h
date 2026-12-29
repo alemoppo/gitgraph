@@ -77,18 +77,19 @@ static void gg_check_trunk_ancestry(const History *h, const GitData *d,
         if (!b->suggested_parent)
             continue;
 
-        /* dai suggeriti si deve arrivare a genealogia gia' risolta, senza
-         * cicli: ogni passo va su un candidato piu' antico */
+        /* Controlla il cammino completo, inclusi gli override. */
         size_t cur = i;
         size_t passi = 0;
-        while (passi < h->branch_count && h->branches[cur].suggested_parent) {
-            size_t next =
-                history_find_branch(h, h->branches[cur].suggested_parent);
+        while (passi < h->branch_count) {
+            const BranchNode *node = &h->branches[cur];
+            const char *target = node->parent ? node->parent : node->suggested_parent;
+            if (!target)
+                break;
+            size_t next = history_find_branch(h, target);
             if (next == (size_t)-1) {
                 CHECK(false,
-                      "%s: '%s' suggerisce '%s' che non esiste fra i branch",
-                      etichetta, h->branches[cur].name,
-                      h->branches[cur].suggested_parent);
+                      "%s: '%s' punta a '%s' che non esiste fra i branch",
+                      etichetta, node->name, target);
                 break;
             }
             cur = next;

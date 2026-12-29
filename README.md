@@ -147,7 +147,8 @@ librerie, configurazione o toolchain.
 ## Configurazione: graph.cfg
 
 Il file è **facoltativo** e si legge da `<radice-repository>/graph.cfg`.
-Se non c'è vale il tronco implicito (`main`, altrimenti `master`).
+Se manca la sezione `[long-lived]`, GitGraph cerca nell'ordine `main`,
+`master` e `trunk` (anche per i repository importati con git-svn).
 Commenti su righe dedicate (`#` o `;`), sezioni nell'ordine che si preferisce,
 `chiave = valore` con spazi attorno all'`=` ammessi (e preferiti in `[parents]`
 quando il nome contiene `=`):
@@ -188,10 +189,15 @@ bugfix/1 = release/1.0
     `origin/release/2.0` corrisponde a `release/2.0` (è lo stesso ramo di
     `release/2.0`); nel modello un remoto con la stessa punta del branch
     locale è uno **specchio** (relazione certa), mentre un remoto con punta
-    diversa resta autonomo e ne conserva la genealogia dedotta: dal solo nome
-    non si deduce una relazione di tracking.
+    diversa condivide la genealogia quando Git conferma il tracking e le due
+    punte sono sulla stessa catena dei primi genitori. In assenza di tracking,
+    un solo remoto omonimo sulla stessa linea viene associato come ipotesi
+    (`dedotto`), salvo che la sua punta coincida già con un altro locale.
 - **`[parents]`**: override manuali con precedenza sull'euristica; stato
-  `configurato`, non un fatto ricavato da Git. Niente wildcard. Se un nome
+  `configurato`, non un fatto ricavato da Git. Niente wildcard. Un nome
+  esatto ha precedenza. Se esiste solo un remoto `origin/feat`, si può
+  scrivere `feat` su entrambi i lati. Se il nome breve è ambiguo, specifica
+  il remoto: GitGraph segnala l'avviso nella barra di stato. Se un nome
   contiene `=` (valido in Git), il separatore è un `=` circondato da spazi:
   `feature=experimental = main`. Senza spazi attorno all'`=` vale il primo `=`,
   per compatibilità con il formato storico `branch=parent`.
@@ -206,12 +212,14 @@ da una sezione, intestazione malformata, `=` dentro `[long-lived]`, riga senza
 `=` o con un nome mancante in `[parents]`, wildcard in `[parents]`, nome non
 valido come riferimento Git, padre uguale al branch, doppio override per lo
 stesso branch. Sono avvisi: nome che non esiste nel repository, pattern senza
-corrispondenze, voce già long-lived, ciclo di override (ogni ciclo è
-segnalato una volta sola, con i nomi dei branch coinvolti; in fase di modello
-i branch coinvolti diventano ambigui).
+corrispondenze, voce già long-lived, nome remoto ambiguo, ciclo di override.
+Se si forma un ciclo, GitGraph elimina prima un suggerimento, poi una
+deduzione. Fra override in conflitto, segnala il ciclo e rende ambiguo
+il primo branch in ordine alfabetico.
 
-`gitgraph_dump` stampa in testa l'ordine long-lived e gli override applicati,
-e la diagnostica su stderr.
+La barra di stato mostra un messaggio di `graph.cfg`, dando precedenza
+agli errori. `gitgraph_dump` stampa in testa l'ordine long-lived e gli
+override letti, e la diagnostica completa su stderr.
 
 ## Uso
 
@@ -251,21 +259,22 @@ nella sezione "Rendering").
   ogni altro ramo reclama, risalendo dalla punta, i commit non ancora
   assegnati, fermandosi al primo gia' assegnato (il suo punto di diramazione).
   Nella visita dei rami restanti il padre precede i figli, cosi' il figlio si ferma al fork e
-  non risale oltre. L'ordine fra rami dello stesso gruppo usa la struttura e
-  l'eta' dei rami, mai il nome. Un commit che nessun ramo reclama (la catena di
+  non risale oltre. Per disegnare un tratto condiviso si preferisce la corsia
+  già integrata nel tronco, poi l'ordine topologico. Un commit che nessun ramo reclama (la catena di
   un ramo cancellato dopo un merge: e' raggiungibile, ma non appartiene piu' a
   nessuno) resta senza proprietario e il layout lo raggruppa in **catene
   anonime** (vedi la disposizione del grafo).
-- **Il nome non decide niente**: l'ordine alfabetico non entra in nessuna
-  regola; i confronti fra famiglie usano la struttura dei commit e, quando
-  serve, l'orario dei commit (dato di Git). Il test `invariance` permuta i
+- **Biforcazioni**: né l'ordine alfabetico né la data del primo commit
+  distinguono il padre dal figlio. Il test `invariance` permuta i
   nomi e verifica che stato, padre, candidati e padre suggerito restino
   identici in ogni permutazione.
 - **Ogni riferimento conserva la sua punta**: due riferimenti con lo stesso
   nome canonico ma punte diverse (`main` e `origin/main` indietro di un
   commit) restano due riferimenti distinti, ciascuno con la propria punta; lo
-  **specchio** si dichiara solo quando la punta coincide davvero, ed e' l'unico
-  caso di relazione `certo` fra riferimenti.
+  **specchio** si dichiara solo quando la punta coincide davvero. Per una
+  coppia locale/upstream allineata GitGraph usa la punta più avanzata per
+  ricostruire la linea, mantenendo entrambi i riferimenti per la navigazione.
+  Un puntatore già sul tronco viene mostrato come etichetta nella sua corsia.
 - **Primo commit proprio** (`first_own_commit`): il piu' vecchio commit
   proprio del branch, cioe' il figlio del punto di diramazione; serve a
   ordinare i fratelli nel layout. Assente per i branch assorbiti o
@@ -274,8 +283,8 @@ nella sezione "Rendering").
   (nessun ramo piu' antico condiviso, o nessun candidato sopravvive ai
   filtri), il modello lo dichiara: stato `nessuno`, messaggio che lo dice e
   `genealogy_undetermined` a `true` nel modello.
-- **Stati del padre**: `certo` (fatto ricavato da Git: uno specchio che punta
-  allo stesso commit di un branch locale), `configurato` (dichiarato in
+- **Stati del padre**: `certo` (specchio o legame di tracking allineato
+  indicato da Git), `configurato` (dichiarato in
   `[parents]` di `graph.cfg`, non un fatto dedotto), `dedotto` (una sola
   ipotesi plausibile), `ambiguo` (piu' ipotesi indistinguibili: non si inventa
   un padre), `nessuno`. Si sceglie in quest'ordine: se il punto di diramazione
@@ -296,28 +305,18 @@ nella sezione "Rendering").
   chi e' nato prima, e l'unico modo per dirlo e' dichiararlo in `[parents]`.
   Il test `invariance` copre anche il caso di due candidati che hanno integrato
   lo stesso branch con un merge: resta `ambiguo` e la motivazione lo dichiara.
-- **Padre suggerito** (`suggested_parent`, `suggestion_basis`): nei casi
-  ambigui il modello indica un suggerimento, **non** un padre: non e' uno stato
-  "certo" ne' "dedotto". Il criterio e' documentato e verificato dal test: fra
-  i candidati ambigui e' il piu' vecchio (col primo commit proprio piu'
-  vecchio del branch), a parita' di date e' il nome, e la motivazione dichiara
-  la base del suggerimento ("padre suggerito per data, poco affidabile con
-  rebase", oppure lo spareggio sul nome). Se nessun fratello e' piu' antico del
-  branch (il ramo e' il piu' vecchio del gruppo), il suggerito e' il primo
-  antenato non fratello sotto il punto di diramazione, cioe' il ramo da cui il
-  gruppo si e' staccato (di solito il tronco): base `SUGGESTION_ANCESTOR` e
-  motivazione "nessun fratello piu' vecchio: padre suggerito '...'". Solo i veri
-  radice (nessun fratello piu' vecchio e nessun antenato non fratello sotto il
-  punto) restano senza suggerimento. Il grafo dei padri suggeriti non ha cicli.
-  Serve al layout per piazzare il branch in modo tratteggiato finche' il padre
-  non e' dichiarato.
+- **Padre suggerito**: nei bivi ambigui entrambi i rami suggeriscono il
+  tronco comune. Se manca un tronco restano senza suggerimento. Il tratto
+  condiviso ha una corsia per il disegno; nei dettagli del commit e nel
+  dump del layout è indicato come ambiguo. Git non registra l'ordine di
+  creazione dei rami.
 - **Gli ambigui si risolvono con `[parents]`**: finche' il padre non e'
   dichiarato in `graph.cfg`, il caso resta ambiguo e il layout mostra il
   suggerimento come tratteggio. Un override valido ha precedenza assoluta e
   rende il padre `configurato`. Esempio: nel repository di prova `branch2` e'
   nato da un commit (B2) che sta sia sulla catena di `branch1` sia su quella di
-  `sp`, quindi e' ambiguo fra i due e il suggerimento e' `branch1`;
-  `parents = branch2 branch1` lo rende certo. Due fratelli nati dallo stesso
+  `sp`, quindi il suggerimento è `main`; la riga `branch2 = branch1` nella
+  sezione `[parents]` lo rende configurato. Due fratelli nati dallo stesso
   punto (`feature/login` e `bugfix/crash` nel repository di riproduzione mk3)
   si dichiarano allo stesso modo.
 - **Gruppi di alias**: piu' riferimenti sulla stessa punta formano una
@@ -326,14 +325,10 @@ nella sezione "Rendering").
   la motivazione lo dichiara.
 - **Long-lived**: sono il tronco o le linee principali; non hanno padre
   dedotto, ne' punto di diramazione, ne' candidati.
-- **Date**: non scelgono mai il padre. Non esistono piu' ne' lo scarto di un
-  candidato per data (un ramo nato dopo non e' "figlio": senza ordine di
-  nascita, due rami nati dallo stesso punto restano fratelli) ne' l'uso della
-  data per decidere il padre. L'eta' decide solo il **suggerimento**: fra
-  candidati ambigui, il padre suggerito e' quello col primo commit proprio
-  piu' vecchio. Quindi la motivazione non contiene piu' uno "scarto dei
-  candidati per data", mentre la frase "padre suggerito per data, poco
-  affidabile con rebase" resta, dichiarata.
+- **Branch cancellati**: per un merge con due genitori e messaggio
+  `Merge branch 'nome'`, i dettagli dei commit anonimi sul ramo integrato
+  riportano il nome come indizio storico. Il testo non crea un branch
+  selezionabile e non modifica i genitori reali.
 - Dettagli e dimostrazione dei filtri: `src/history.h` e l'intestazione di
   `src/history.c`.
 
@@ -384,15 +379,11 @@ e gli archi tra commit.
   la corsia senza unire i rami. Le colonne risultanti sono ordinate secondo
   la prima famiglia incontrata nella visita genealogica (fratelli dal piu'
   vecchio al piu' recente).
-- **Etichette remote**: un riferimento remoto la cui punta sta sulla catena dei
-  primi genitori del branch **locale con lo stesso nome** (in anticipo o in
-  ritardo) non ha una corsia propria: e' un'etichetta del locale e ne condivide
-  la corsia (`label_of` nel nodo). Un remoto senza locale resta un ramo normale.
-  In `origin/main` indietro di un commit, `origin/main` sta sulla corsia di
-  `main`; se invece e' in anticipo, i suoi commit sono suoi ma la corsia resta
-  quella di `main`. E' l'unico caso in cui due nodi con la stessa riga possono
-  stare in corsie diverse (l'etichetta e l'eventuale altro ramo sulla stessa
-  punta).
+- **Etichette**: `main` e `origin/main` allineati sulla catena dei primi
+  genitori condividono la corsia, anche quando una punta è più avanti.
+  Vale anche per un upstream univoco con nome diverso. Se le storie
+  divergono rimangono separate. I riferimenti già sul tronco si leggono
+  all'altezza del commit a cui puntano.
 - **Archi fra branch**: continui verso il padre certo, configurato o dedotto;
   tratteggiati verso il padre **suggerito** di un caso ambiguo, da mostrare
   tratteggiato finche' `[parents]` non dichiara il padre vero. Le etichette
@@ -753,7 +744,7 @@ Diciannove test senza finestra (15 se la GUI non e' compilata):
    corsia, le **etichette remote** (`origin/main`, `upstream/main` sulla
    corsia di `main`; `origin/branch1` etichetta di `branch1`), archi continui
    verso il padre e tratteggiati verso il suggerito (`branch1` -> `main`,
-   `branch2` -> `branch1`), corsie contigue 0..lanes-1 col **blocco anonimo**
+   `branch2` -> `main`), corsie contigue 0..lanes-1 col **blocco anonimo**
    subito dopo i tronchi. Verifica inoltre la **disposizione dei commit**: una
    cella per commit con riga, corsia e proprietario attesi (`A`,`B`,`C` a
    `main`; `B1`..`B3` a `branch1`; `C1`,`C2` a `branch2`; il merge a `main`), la
@@ -822,7 +813,7 @@ Diciannove test senza finestra (15 se la GUI non e' compilata):
    due repository piccoli nella directory temporanea (nidificazione e tre rami
    dallo stesso commit, anche con tutti i commit alla stessa ora, come nei
    repository generati in blocco) e li rimuove alla fine. L'unica cosa che non
-   viene confrontata e' lo spareggio dichiarato sul nome a parita' di date:
+   viene confrontata e' lo spareggio dichiarato sul nome fra alias:
    li' si verifica la base dello spareggio, non la scelta. Per il caso di **due
    candidati che hanno integrato lo stesso branch con un merge** costruisce un
    repository dedicato e confronta, oltre a tutte le permutazioni dei nomi,
@@ -832,8 +823,9 @@ Diciannove test senza finestra (15 se la GUI non e' compilata):
    il grafo dei padri suggeriti non contenga cicli in nessuna permutazione, e
    costruisce i quattro casi di riproduzione mk3 (due rami nati dallo stesso
    punto, modalita' A e B con i nomi in entrambi gli ordini): tutti devono
-   risultare `ambigui` con l'altro come unico candidato e un solo padre
-   suggerito per data;
+   risultare `ambigui` con lo stesso tronco suggerito. `graph_regressions`
+   verifica anche l'output di `--suggest-parents`, gli override con nomi
+   remoti, il tracking, i tag annidati e il tronco implicito `trunk`;
 9. `make_scale_small` + `scale_small`: ~363 riferimenti / 10.000 commit entro
    3 s; il test verifica il riuso delle corsie (tre in totale nelle fixture
    di scala) e l'assenza di corsie anonime;
@@ -873,8 +865,8 @@ costruzione del modello, non la generazione.
 
 Il repository di prova contiene: merge `--no-ff`, fast-forward, branch
 cancellato, gruppo di alias (piu' branch sullo stesso commit), gruppo isolato
-(tre rami dallo stesso commit: tutti ambigui fra loro, con il padre
-suggerito per data dichiarato solo sul ramo nato dopo), ramo nato da
+(tre rami dallo stesso commit: tutti ambigui fra loro, senza un tronco
+da suggerire), ramo nato da
 un commit interno di un altro ramo (che resta ambiguo fra i due rami che lo
 contengono),
 riferimenti remoti con punte diverse (`origin/main`, `upstream/main`) piu' uno

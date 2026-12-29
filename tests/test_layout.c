@@ -10,7 +10,7 @@
  *    la cui punta sta sulla catena dei primi genitori del locale con lo stesso
  *    nome e' un'etichetta e non ha una corsia propria (label_of);
  *  - un arco tratteggiato verso il padre suggerito dei casi ambigui noti
- *    (branch1 -> main, branch2 -> branch1);
+ *    (branch1 e branch2 -> main);
  *  - corsie contigue 0..lanes-1; il blocco anonimo (una o piu' corsie) sta
  *    subito dopo i tronchi e nessun nodo-branch lo usa;
  *  - ogni commit con riga, corsia del proprietario (o del blocco anonimo) e
@@ -363,8 +363,8 @@ static void check_table(const char *repo)
         {"C1", 3, 2, "branch2"},
         {"C", 4, 0, "main"},
         {"B3", 5, 1, "branch1"},
-        {"B2", 6, 1, "branch1"},
-        {"B1", 7, 1, "branch1"},
+        {"B2", 6, 2, "branch2"},
+        {"B1", 7, 2, "branch2"},
         {"B", 8, 0, "main"},
         {"A", 9, 0, "main"},
     };
@@ -431,11 +431,10 @@ static void check_table(const char *repo)
               strcmp(hist.branches[lay.commits[x].owner].name, "origin/main") == 0,
           "sintetico: X (in anticipo) non e' di origin/main o non e' figlio di M");
 
-    /* tabella scritta a mano degli archi tra commit: un arco per genitore, col
-     * tipo dedotto dalle corsie. B1 e C1 sono i commit proprietari piu' vecchi
-     * di branch1 e branch2: il loro primo genitore sta in un'altra corsia, e
-     * l'arco di diramazione va li' (B1 -> B, C1 -> B2), non al fork dedotto del
-     * modello. */
+    /* B1 e B2 sono condivisi; per il disegno seguono la corsia integrata
+     * in main (branch2). Il bivio e' sempre B2. */
+    CHECK(hist.shared[6] && hist.shared[7] && !hist.shared[5] && !hist.shared[3],
+          "sintetico: solo il tratto B1-B2 e' ambiguo");
     {
         static const struct {
             const char *from;
@@ -446,9 +445,9 @@ static void check_table(const char *repo)
             {"M", "C", LAYOUT_CEDGE_FIRST_PARENT},
             {"M", "C2", LAYOUT_CEDGE_MERGE_PARENT},
             {"C2", "C1", LAYOUT_CEDGE_FIRST_PARENT},
-            {"C1", "B2", LAYOUT_CEDGE_BRANCH},
+            {"C1", "B2", LAYOUT_CEDGE_FIRST_PARENT},
             {"C", "B", LAYOUT_CEDGE_FIRST_PARENT},
-            {"B3", "B2", LAYOUT_CEDGE_FIRST_PARENT},
+            {"B3", "B2", LAYOUT_CEDGE_BRANCH},
             {"B2", "B1", LAYOUT_CEDGE_FIRST_PARENT},
             {"B1", "B", LAYOUT_CEDGE_BRANCH},
             {"B", "A", LAYOUT_CEDGE_FIRST_PARENT},
@@ -490,6 +489,26 @@ static void check_table(const char *repo)
         hist.branches[remote] = saved;
     }
     history_free(&hist);
+    ParentOverride relation = {"branch2", "branch1"};
+    cfg.overrides = &relation;
+    cfg.override_count = 1;
+    if (history_build(&hist, &data, &cfg, err, sizeof err)) {
+        layout_build(&lay, &hist);
+        size_t b1 = history_find_branch(&hist, "branch1");
+        size_t b2 = history_find_branch(&hist, "branch2");
+        CHECK(!hist.shared[6] && !hist.shared[7] && lay.commits[6].owner == b1 &&
+              lay.commits[7].owner == b1 && edge_exists(&lay, b2, b1, LAYOUT_EDGE_PARENT),
+              "sintetico: override ignorato sul tratto condiviso");
+        CHECK(cedge_exists(&lay, 3, 6, LAYOUT_CEDGE_BRANCH) &&
+              cedge_exists(&lay, 5, 6, LAYOUT_CEDGE_FIRST_PARENT),
+              "sintetico: archi errati dopo la configurazione del padre");
+        layout_free(&lay);
+        history_free(&hist);
+    } else {
+        CHECK(false, "sintetico con override: %s", err);
+    }
+    cfg.override_count = 0;
+    cfg.overrides = NULL;
     config_free(&cfg);
     gitdata_free(&data);
 }
@@ -991,10 +1010,15 @@ int main(int argc, char **argv)
     size_t b2i = history_find_branch(&hist, "branch2");
     REQUIRE(b2i != (size_t)-1, "branch2 assente");
     REQUIRE(hist.branches[b2i].suggested_parent != NULL &&
-                strcmp(hist.branches[b2i].suggested_parent, "branch1") == 0,
-            "branch2: suggerito atteso branch1");
-    CHECK(edge_exists(&lay, b2i, bi, LAYOUT_EDGE_SUGGESTED),
-          "branch2: manca l'arco tratteggiato verso branch1");
+                strcmp(hist.branches[b2i].suggested_parent, "main") == 0,
+            "branch2: suggerito atteso main");
+    CHECK(edge_exists(&lay, b2i, mi, LAYOUT_EDGE_SUGGESTED),
+          "branch2: manca l'arco tratteggiato verso main");
+    CHECK(hist.shared[commit_subject(&data, "B2")] && hist.shared[commit_subject(&data, "B1")],
+          "B1 e B2 devono essere segnalati come condivisi");
+    size_t ff = history_find_branch(&hist, "ff");
+    CHECK(ff != NO_TIP && lay.nodes[ff].lane == lay.nodes[mi].lane &&
+          lay.nodes[ff].label_of == mi, "ff: etichetta sulla corsia del tronco");
 
     /* commit: proprietario atteso per i casi noti del repository di prova */
     struct {
@@ -1025,6 +1049,8 @@ int main(int argc, char **argv)
      * subito dopo il tronco */
     size_t t1 = commit_subject(&data, "T1");
     REQUIRE(t1 != NO_TIP, "commit T1 assente");
+    CHECK(hist.merge_hint[t1] && !strcmp(hist.merge_hint[t1], "temp"),
+          "T1: nome storico del ramo cancellato atteso dal merge");
     CHECK(lay.commits[t1].owner == NO_TIP,
           "T1 (branch cancellato) ha un proprietario");
     CHECK(lay.anon_lane != NO_TIP && lay.anon_lane_count == 1 &&

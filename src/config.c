@@ -109,6 +109,8 @@ void config_set_implicit_trunk(GraphConfig *cfg, char *const *branch_names,
         trunk = "main";
     else if (name_in_list(branch_names, branch_count, "master"))
         trunk = "master";
+    else if (name_in_list(branch_names, branch_count, "trunk"))
+        trunk = "trunk";
     if (!trunk)
         return;
     cfg->long_lived = xmalloc(sizeof(char *));
@@ -375,17 +377,30 @@ static void add_long_lived(Parser *p, size_t line, const char *pattern)
     free(hits);
 }
 
-/* Un nome (di override o di riferimento) esiste fra i riferimenti noti? Si
- * confronta con il nome e con il nome canonico, cosi' "release/2.0" riconosce
- * anche "origin/release/2.0". */
-static bool branch_present(const Parser *p, const char *name)
+/* Risolvi entrambi i lati prima di controllare duplicati e cicli. Un nome
+ * esatto ha precedenza su qualsiasi abbreviazione di un remoto. */
+static const char *resolve_override(Parser *p, size_t line, const char *name)
 {
+    const char *match = NULL;
+    size_t count = 0;
     for (size_t i = 0; i < p->branch_count; i++) {
         const ConfigBranch *b = &p->branches[i];
-        if (strcmp(b->name, name) == 0 || strcmp(b->canonical, name) == 0)
-            return true;
+        if (strcmp(b->name, name) == 0)
+            return b->name;
+        if (strcmp(b->canonical, name) == 0) {
+            match = b->name;
+            count++;
+        }
     }
-    return false;
+    if (count > 1) {
+        diag(p, CONFIG_DIAG_WARNING, line,
+             "'%s' ambiguo: specificare il remoto in [parents]; override ignorato", name);
+        return NULL;
+    }
+    if (!match)
+        diag(p, CONFIG_DIAG_WARNING, line,
+             "il branch '%s' non esiste in questo repository: l'override verra' ignorato", name);
+    return match ? match : name;
 }
 
 static void add_override(Parser *p, size_t line, const char *branch, const char *parent)
@@ -400,6 +415,10 @@ static void add_override(Parser *p, size_t line, const char *branch, const char 
              "'%s' non e' un nome di riferimento valido", parent);
         return;
     }
+    branch = resolve_override(p, line, branch);
+    parent = resolve_override(p, line, parent);
+    if (!branch || !parent)
+        return;
     if (strcmp(branch, parent) == 0) {
         diag(p, CONFIG_DIAG_ERROR, line,
              "'%s' non puo' essere padre di se stesso", branch);
@@ -413,14 +432,6 @@ static void add_override(Parser *p, size_t line, const char *branch, const char 
             return;
         }
     }
-    if (!branch_present(p, branch))
-        diag(p, CONFIG_DIAG_WARNING, line,
-             "il branch '%s' non esiste in questo repository: l'override verra' ignorato",
-             branch);
-    if (!branch_present(p, parent))
-        diag(p, CONFIG_DIAG_WARNING, line,
-             "il branch padre '%s' non esiste in questo repository: l'override verra' ignorato",
-             parent);
     p->cfg->overrides = xrealloc(p->cfg->overrides,
                                   (p->cfg->override_count + 1) * sizeof(ParentOverride));
     p->cfg->overrides[p->cfg->override_count].branch = xstrdup(branch);

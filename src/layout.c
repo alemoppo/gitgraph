@@ -340,23 +340,33 @@ void layout_build_mode(Layout *out, const History *h, bool reuse_named)
     size_t *fam_of = xmalloc(n * sizeof(size_t));
     size_t *label_of = xmalloc(n * sizeof(size_t));
     for (size_t i = 0; i < n; i++)
-        label_of[i] = NO_IDX;
+        fam_of[i] = label_of[i] = NO_IDX;
     size_t *seen = xmalloc((cc ? cc : 1) * sizeof(size_t));
     for (size_t k = 0; k < cc; k++)
         seen[k] = NO_IDX;
 
     Fam *fams = xmalloc(n * sizeof(Fam));
     size_t fam_count = 0;
-    /* due passate: prima i rami locali (creano le famiglie), poi i remoti,
-     * che possono essere solo etichette di un locale */
-    for (int pass = 0; pass < 2; pass++) {
+    /* I tronchi precedono le etichette, anche se sono solo remoti.
+     * I riferimenti di tracking vengono dopo il rispettivo locale. */
+    for (int pass = 0; pass < 5; pass++) {
         for (size_t i = 0; i < n; i++) {
             const BranchNode *b = &h->branches[i];
-            if ((pass == 0) == b->is_remote)
+            int phase = b->lane_anchor ? (b->is_remote ? 4 : 3) :
+                        b->is_long_lived && !b->is_remote ? 0 :
+                        b->is_long_lived ? 1 : !b->is_remote ? 2 : 4;
+            if (pass != phase)
                 continue;
             size_t tip = b->tip_pos;
             size_t f = NO_IDX;
-            if (b->is_remote) {
+            if (b->lane_anchor) {
+                size_t anchor = history_find_branch(h, b->lane_anchor);
+                if (anchor < n && fam_of[anchor] != NO_IDX) {
+                    f = fam_of[anchor];
+                    label_of[i] = anchor;
+                }
+            }
+            if (f == NO_IDX && b->is_remote && !b->is_long_lived) {
                 /* etichetta: il locale con lo stesso nome, se la punta del
                  * remoto sta sulla sua catena dei primi genitori */
                 size_t li = history_find_branch(h, b->canonical);
@@ -527,7 +537,7 @@ void layout_build_mode(Layout *out, const History *h, bool reuse_named)
             target = b->suggested_parent;
             kind = LAYOUT_EDGE_SUGGESTED;
         }
-        if (!target)
+        if (!target || fams[fam_of[i]].trunk)
             continue;
         size_t j = history_find_branch(h, target);
         /* niente archi verso se stessi ne' dentro la stessa famiglia (uno

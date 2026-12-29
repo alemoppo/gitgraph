@@ -12,7 +12,7 @@
  * padre, candidati e padre suggerito devono coincidere in ogni permutazione.
  *
  * L'unica eccezione dichiarata e' il pareggio sul nome fra candidati con la
- * stessa data (suggestion_basis = SUGGESTION_NAME_TIE): li' il nome e' la
+ * stessa punta (suggestion_basis = SUGGESTION_NAME_TIE): li' il nome e' la
  * regola, quindi il confronto verifica solo la base dello spareggio e non la
  * scelta.
  */
@@ -142,8 +142,7 @@ static char *describe(const History *h, const GitData *d)
         }
         free(tags);
         sb_append(&sb, "]");
-        /* padre suggerito: per data e' una scelta confrontabile; a parita' di
-         * date e' il nome (regola dichiarata) e quindi non confrontabile */
+        /* Il nome usato per distinguere alias cambia con la permutazione. */
         if (h->branches[i].suggestion_basis == SUGGESTION_NAME_TIE)
             sb_append(&sb, " suggerito=parita-di-nome");
         else if (h->branches[i].suggested_parent)
@@ -385,9 +384,7 @@ static size_t permutations(size_t n, size_t perm[][4], size_t max)
 
 /* I padri suggeriti formano un grafo con un arco per ogni stato 'ambiguo' con
  * suggerimento: se contenessero un ciclo, il layout non potrebbe seguirli e
- * la "catena dei padri" non avrebbe senso. La selezione del suggerito scende
- * nell'ordine (data, nome), quindi un ciclo non puo' chiudersi: qui si
- * verifica a posteriori su ogni modello costruito. */
+ * la "catena dei padri" non avrebbe senso. Si verifica ogni modello costruito. */
 static void check_suggestions_acyclic(const History *h, const char *etichetta)
 {
     size_t count = h->branch_count;
@@ -999,10 +996,7 @@ static bool make_doppio_merge(const char *path, const char *b_name,
 
 /* Verita' nota dei casi mk3 (regola dei fratelli): i due rami nascono dallo
  * stesso punto e nessuno contiene l'altro, quindi sono sempre ambigui
- * l'uno con l'altro, qualunque sia il nome. Il ramo piu' antico ha anche
- * il tronco main fra i candidati (il primo antenato non fratello sotto il
- * punto di diramazione) e lo suggerisce: nessun fratello e' piu' vecchio di
- * lui. Il ramo nato dopo suggerisce il piu' antico del gruppo, per data. */
+ * l'uno con l'altro, qualunque sia il nome o la data dei commit. */
 static void check_mk3(const GitData *data, const char *p_name,
                       const char *c_name, bool p_piu_vecchio,
                       const char *etichetta)
@@ -1023,7 +1017,7 @@ static void check_mk3(const GitData *data, const char *p_name,
         config_free(&cfg);
         return;
     }
-    /* il ramo nato dopo dichiara il suggerimento verso il piu' antico */
+    /* Invertire le date non inverte la paternita'. */
     const char *nome_nato_prima = p_piu_vecchio ? p_name : c_name;
     const char *nome_nato_dopo = p_piu_vecchio ? c_name : p_name;
     for (size_t i = 0; i < hist.branch_count; i++) {
@@ -1043,52 +1037,14 @@ static void check_mk3(const GitData *data, const char *p_name,
             if (strcmp(b->candidates[k], "main") == 0)
                 c_main = true;
         }
-        if (e_prima) {
-            /* il piu' antico del gruppo: il fratello e il tronco da cui il
-             * gruppo si e' staccato (primo antenato non fratello sotto il
-             * punto), entrambi in lizza, pero' resta ambiguo */
-            CHECK(b->candidate_count == 2 && c_altro && c_main,
-                  "%s: '%s' attesi i candidati '%s' e 'main', trovati %zu",
-                  etichetta, b->name, altro, b->candidate_count);
-        } else {
-            CHECK(b->candidate_count == 1 && c_altro,
-                  "%s: '%s' atteso con unico candidato '%s', trovati %zu",
-                  etichetta, b->name, altro, b->candidate_count);
-        }
-        if (e_dopo) {
-            CHECK(b->suggested_parent &&
-                      strcmp(b->suggested_parent, nome_nato_prima) == 0,
-                  "%s: '%s' atteso col suggerito '%s', trovato %s", etichetta,
-                  b->name, nome_nato_prima,
-                  b->suggested_parent ? b->suggested_parent : "-");
-            CHECK(b->suggestion_basis == SUGGESTION_DATE,
-                  "%s: '%s' base del suggerimento %d, attesa per data",
-                  etichetta, b->name, (int)b->suggestion_basis);
-            CHECK(b->motivation &&
-                      strstr(b->motivation, "padre suggerito per data") &&
-                      strstr(b->motivation, "poco affidabile con rebase"),
-                  "%s: '%s' motivazione senza la dichiarazione del "
-                  "suggerimento per data: %s",
-                  etichetta, b->name, b->motivation ? b->motivation : "-");
-        } else {
-            /* il piu' antico: nessun fratello vecchio, quindi suggerisce il
-             * primo antenato non fratello sotto il punto (qui il tronco main) */
-            CHECK(b->suggested_parent &&
-                      strcmp(b->suggested_parent, "main") == 0,
-                  "%s: '%s' atteso col suggerito 'main', trovato %s", etichetta,
-                  b->name,
-                  b->suggested_parent ? b->suggested_parent : "-");
-            CHECK(b->suggestion_basis == SUGGESTION_ANCESTOR,
-                  "%s: '%s' base del suggerimento %d, attesa da antenato",
-                  etichetta, b->name, (int)b->suggestion_basis);
-            CHECK(b->motivation &&
-                      strstr(b->motivation,
-                             "nessun fratello piu' vecchio: padre suggerito "
-                             "'main'"),
-                  "%s: '%s' motivazione senza la dichiarazione del suggerito "
-                  "antenato: %s",
-                  etichetta, b->name, b->motivation ? b->motivation : "-");
-        }
+        CHECK(b->candidate_count == 2 && c_altro && c_main,
+              "%s: '%s' attesi i candidati '%s' e 'main', trovati %zu",
+              etichetta, b->name, altro, b->candidate_count);
+        CHECK(b->suggested_parent && !strcmp(b->suggested_parent, "main") &&
+              b->suggestion_basis == SUGGESTION_ANCESTOR,
+              "%s: '%s' deve suggerire il tronco comune", etichetta, b->name);
+        CHECK(b->fork_pos < data->commit_count && hist.shared[b->fork_pos],
+              "%s: tratto condiviso non marcato", etichetta);
     }
     check_suggestions_acyclic(&hist, etichetta);
     gg_check_trunk_ancestry(&hist, data, etichetta);
@@ -1190,8 +1146,7 @@ int main(int argc, char **argv)
     remove_tree(path3);
 
     /* i quattro casi di riproduzione mk3: modalita' A e B con i nomi in
-     * entrambi gli ordini. La verita' attesa (fratelli sempre ambigui, un
-     * solo suggerimento per data) non dipende dai nomi. */
+     * entrambi gli ordini. Fratelli sempre ambigui e stesso tronco comune. */
     const struct {
         const char *p, *c;
         char mode;

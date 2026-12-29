@@ -353,8 +353,7 @@ static int test_history_default(const GitData *data)
      * nascita non disponibile, i due sono fratelli per natura (regola dei
      * fratelli) e il punto di diramazione di branch1 si ferma a B2, dove
      * resta in lizza solo branch2 (sp e' nato piu' in alto, su B3, e sotto il
-     * punto resta un figlio escluso). branch1 e' pero' il piu' antico della
-     * (B3 precede C1): la discesa sotto il punto continua fino al tronco
+     * punto resta un figlio escluso). La discesa continua fino al tronco
      * main, il primo antenato non fratello, che si aggiunge ai candidati e
      * diventa il padre suggerito. Lo stato resta ambiguo (un fratello
      * potrebbe essere il vero padre) e main non si deduce perche' non sta
@@ -386,7 +385,7 @@ static int test_history_default(const GitData *data)
           (int)b1->suggestion_basis);
     CHECK(b1->motivation &&
               strstr(b1->motivation,
-                     "nessun fratello piu' vecchio: padre suggerito 'main'"),
+                     "tronco comune: 'main'"),
           "branch1: la motivazione deve dichiarare il suggerito antenato: %s",
           b1->motivation ? b1->motivation : "-");
 
@@ -394,27 +393,24 @@ static int test_history_default(const GitData *data)
     const BranchNode *b2 = branch_named(&hist, "branch2");
     REQUIRE(b2 != NULL, "branch2 assente");
     /* branch2 e' nato da B2, che sta sulla catena di branch1 e anche su quella
-     * di sp: la struttura non distingue, quindi nessun padre e' dedotto. I
-     * candidati sono elencati e il suggerimento (non un padre) e' il candidato
-     * col primo commit proprio piu' vecchio: B1 (branch1) precede SP1 (sp). */
+     * di sp: la struttura non distingue, quindi nessun padre e' dedotto. */
     CHECK(b2->state == PARENT_AMBIGUOUS && b2->parent == NULL,
           "branch2: stato %d con padre %s, atteso ambiguo senza padre",
           (int)b2->state, b2->parent ? b2->parent : "-");
     CHECK(candidates_contain(b2, "branch1") && candidates_contain(b2, "sp"),
           "branch2: candidati attesi branch1 e sp");
-    /* tre nomi, due famiglie: origin/branch1 e' lo specchio di branch1 */
-    CHECK(b2->candidate_count == 3 && candidates_contain(b2, "origin/branch1"),
-          "branch2: candidati attesi branch1, origin/branch1 e sp, trovati %zu",
+    CHECK(b2->candidate_count == 4 && candidates_contain(b2, "origin/branch1") &&
+          candidates_contain(b2, "main"),
+          "branch2: candidati attesi branch1, origin/branch1, sp e main, trovati %zu",
           b2->candidate_count);
-    CHECK(b2->suggested_parent && strcmp(b2->suggested_parent, "branch1") == 0,
-          "branch2: padre suggerito %s, atteso branch1",
+    CHECK(b2->suggested_parent && strcmp(b2->suggested_parent, "main") == 0,
+          "branch2: padre suggerito %s, atteso main",
           b2->suggested_parent ? b2->suggested_parent : "-");
-    CHECK(b2->suggestion_basis == SUGGESTION_DATE,
-          "branch2: base del suggerimento %d, atteso SUGGESTION_DATE",
+    CHECK(b2->suggestion_basis == SUGGESTION_ANCESTOR,
+          "branch2: base del suggerimento %d, atteso SUGGESTION_ANCESTOR",
           (int)b2->suggestion_basis);
-    CHECK(b2->motivation && strstr(b2->motivation, "padre suggerito per data") &&
-              strstr(b2->motivation, "poco affidabile con rebase"),
-          "branch2: la motivazione deve dichiarare il suggerimento per data: %s",
+    CHECK(b2->motivation && strstr(b2->motivation, "tronco comune: 'main'"),
+          "branch2: la motivazione deve dichiarare il tronco comune: %s",
           b2->motivation ? b2->motivation : "-");
     CHECK(b2->fork_hash && b2h && strcmp(b2->fork_hash, b2h) == 0,
           "branch2: fork atteso su B2");
@@ -482,9 +478,7 @@ static int test_history_default(const GitData *data)
 
     /* oB e oC nascono come oA dallo stesso punto R: i tre sono fratelli per
      * natura (regola dei fratelli) e nessuno contiene l'altro, quindi nessun
-     * padre e' dedotto. Per oB e per oC resta in lizza oA, che ha il primo
-     * commit proprio piu' vecchio (OA precede OC e OB): il suggerito e' oA,
-     * per data. */
+     * padre e' dedotto. Senza tronco, nessuno viene suggerito. */
     const BranchNode *oc = branch_named(&hist, "oC");
     REQUIRE(oc != NULL, "oC assente");
     /* oC e' nato da R come oA e come oB: due fratelli pari, due candidati
@@ -497,16 +491,8 @@ static int test_history_default(const GitData *data)
     CHECK(oc->candidate_count == 2 && candidates_contain(oc, "oA") &&
               candidates_contain(oc, "oB"),
           "oC: candidati attesi oA e oB, trovati %zu", oc->candidate_count);
-    CHECK(oc->suggested_parent && strcmp(oc->suggested_parent, "oA") == 0,
-          "oC: padre suggerito %s, atteso oA",
-          oc->suggested_parent ? oc->suggested_parent : "-");
-    CHECK(oc->suggestion_basis == SUGGESTION_DATE,
-          "oC: base del suggerimento %d, atteso SUGGESTION_DATE",
-          (int)oc->suggestion_basis);
-    CHECK(oc->motivation && strstr(oc->motivation, "padre suggerito per data") &&
-              strstr(oc->motivation, "poco affidabile con rebase"),
-          "oC: la motivazione deve dichiarare il suggerimento per data: %s",
-          oc->motivation ? oc->motivation : "-");
+    CHECK(!oc->suggested_parent && oc->suggestion_basis == SUGGESTION_NONE,
+          "oC: suggerimento da data non ammesso");
 
     const BranchNode *ob = branch_named(&hist, "oB");
     REQUIRE(ob != NULL, "oB assente");
@@ -514,12 +500,8 @@ static int test_history_default(const GitData *data)
           "oB: stato %d, atteso ambiguo (stessa base di oC)", (int)ob->state);
     CHECK(candidates_contain(ob, "oA") && candidates_contain(ob, "oC"),
           "oB: candidati attesi oA e oC");
-    CHECK(ob->suggested_parent && strcmp(ob->suggested_parent, "oA") == 0,
-          "oB: padre suggerito %s, atteso oA",
-          ob->suggested_parent ? ob->suggested_parent : "-");
-    CHECK(ob->suggestion_basis == SUGGESTION_DATE,
-          "oB: base del suggerimento %d, atteso SUGGESTION_DATE",
-          (int)ob->suggestion_basis);
+    CHECK(!ob->suggested_parent && ob->suggestion_basis == SUGGESTION_NONE,
+          "oB: suggerimento da data non ammesso");
 
     /* La frase "basato sulla data" e' quella dello scarto fra candidati due a
      * due, rimossa: il suggerimento usa altre parole e va solo dove c'e' una
@@ -531,9 +513,7 @@ static int test_history_default(const GitData *data)
               hist.branches[i].name,
               hist.branches[i].motivation ? hist.branches[i].motivation : "-");
     }
-    /* oA: e' il ramo piu' antico del gruppo isolato: i suoi due candidati
-     * (oB, oC) sono fratelli nati dopo di lui, quindi nessuno e' eleggibile
-     * come padre suggerito e il caso resta ambiguo, dichiarato. */
+    /* oA: anche questo ramo del gruppo isolato resta ambiguo. */
     const BranchNode *oa = branch_named(&hist, "oA");
     REQUIRE(oa != NULL, "oA assente");
     CHECK(oa->state == PARENT_AMBIGUOUS && oa->parent == NULL,
@@ -545,7 +525,7 @@ static int test_history_default(const GitData *data)
               candidates_contain(oa, "oC"),
           "oA: candidati attesi oB e oC, trovati %zu", oa->candidate_count);
     CHECK(oa->suggested_parent == NULL && oa->suggestion_basis == SUGGESTION_NONE,
-          "oA: nessun padre suggerito atteso (e' il piu' antico del gruppo)");
+          "oA: nessun padre suggerito atteso (tronco assente)");
     CHECK(oa->motivation && strstr(oa->motivation, "nessun padre suggerito"),
           "oA: la motivazione deve dichiarare che non c'e' un padre"
           " suggerito: %s",
@@ -683,7 +663,8 @@ static int test_overrides(const GitData *data)
           b2->parent ? b2->parent : "-", (int)b2->state);
     history_free(&hist);
 
-    /* override verso un branch inesistente: ignorato */
+    /* Override verso un branch inesistente: ignorato. Configurazione
+     * costruita a mano, senza tronco: nessun suggerimento. */
     ov[0].branch = "branch2";
     ov[0].parent = "non-esiste";
     REQUIRE(history_build(&hist, data, &cfg, err, sizeof err),
@@ -691,8 +672,8 @@ static int test_overrides(const GitData *data)
     b2 = branch_named(&hist, "branch2");
     REQUIRE(b2 != NULL, "branch2 assente (2)");
     CHECK(b2->state == PARENT_AMBIGUOUS && b2->parent == NULL &&
-              b2->suggested_parent && strcmp(b2->suggested_parent, "branch1") == 0,
-          "override invalido: branch2 resta ambiguo con suggerimento %s",
+              !b2->suggested_parent && strstr(b2->motivation, "inesistente"),
+          "override invalido: suggerimento inatteso %s",
           b2->suggested_parent ? b2->suggested_parent : "-");
     history_free(&hist);
 

@@ -6,6 +6,12 @@ execute_process(COMMAND git init -q -b main "${repo}" COMMAND_ERROR_IS_FATAL ANY
 execute_process(COMMAND git -C "${repo}" -c user.name=Tester -c user.email=test@example.org
     commit --allow-empty -qm sample COMMAND_ERROR_IS_FATAL ANY)
 file(WRITE "${repo}/HEAD" "test")
+execute_process(COMMAND git -C "${repo}" -c user.name=Tester -c user.email=test@example.org
+    tag -a -m first first COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND git -C "${repo}" -c user.name=Tester -c user.email=test@example.org
+    -c advice.nestedTag=false tag -a -m outer outer first COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${GITGRAPH}" --headless --search outer "${repo}"
+    COMMAND_ERROR_IS_FATAL ANY)
 file(WRITE "${repo}/graph.cfg" "[invalid]\n")
 execute_process(COMMAND "${GITGRAPH}" --headless --search "author:Tester message:sample"
     "${repo}" RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)

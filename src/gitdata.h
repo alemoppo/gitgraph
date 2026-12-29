@@ -78,6 +78,7 @@ typedef struct {
     RefKind kind;
     bool is_head;      /* HEAD puntata qui (branch corrente) */
     char *tag_object;  /* oggetto originale per la cancellazione condizionale */
+    char *upstream;    /* ref completa configurata per il branch locale */
 } GitRef;
 
 typedef struct {
