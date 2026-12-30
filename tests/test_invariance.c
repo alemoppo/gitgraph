@@ -995,6 +995,8 @@ static bool make_doppio_merge(const char *path, const char *b_name,
     return run_git_in(path, fine, err, err_size);
 }
 
+static void check_mk3_scene(const History *hist, const char *etichetta);
+
 /* Verita' nota dei casi mk3 (regola dei fratelli): i due rami nascono dallo
  * stesso punto e nessuno contiene l'altro, quindi sono sempre ambigui
  * l'uno con l'altro, qualunque sia il nome o la data dei commit. */
@@ -1049,12 +1051,47 @@ static void check_mk3(const GitData *data, const char *p_name,
     }
     check_suggestions_acyclic(&hist, etichetta);
     gg_check_trunk_ancestry(&hist, data, etichetta);
+    check_mk3_scene(&hist, etichetta);
+    /* Ripetere la prova anche dopo aver accettato i suggerimenti per
+     * uno o entrambi i rami. Il padre configurato non risolve il bivio. */
+    ParentOverride parents[] = {{xstrdup(p_name), "main"}, {xstrdup(c_name), "main"}};
+    cfg.overrides = parents;
+    for (size_t count = 1; count <= 2; ++count) {
+        cfg.override_count = count;
+        History configured;
+        if (!history_build(&configured, data, &cfg, err, sizeof err)) {
+            CHECK(false, "%s: history_build con override: %s", etichetta, err);
+            break;
+        }
+        for (size_t j = 0; j < count; ++j) {
+            size_t id = history_find_branch(&configured, parents[j].branch);
+            CHECK(id < configured.branch_count &&
+                  configured.branches[id].state == PARENT_CONFIGURED,
+                  "%s: override ignorato", etichetta);
+        }
+        check_mk3_scene(&configured, etichetta);
+        history_free(&configured);
+    }
+    free(parents[0].branch);
+    free(parents[1].branch);
+    cfg.overrides = NULL;
+    cfg.override_count = 0;
+    printf("%s: verificati '%s' e '%s' (fratelli, ambigui)\n", etichetta,
+           nome_nato_prima, nome_nato_dopo);
+    history_free(&hist);
+    free(names);
+    config_free(&cfg);
+}
+
+static void check_mk3_scene(const History *hist, const char *etichetta)
+{
+    const GitData *data = hist->data;
     for (int reuse = 0; reuse <= 1; ++reuse) {
         Layout lay;
-        layout_build_mode(&lay, &hist, reuse != 0);
-        gg_check_layout(&lay, &hist, etichetta);
+        layout_build_mode(&lay, hist, reuse != 0);
+        gg_check_layout(&lay, hist, etichetta);
         Render sc;
-        render_build(&sc, data, &hist, &lay, NULL);
+        render_build(&sc, data, hist, &lay, NULL);
         CHECK(sc.lane_count == 4 && lay.shared_lane_count == 1,
               "%s: attesi tronco, tratto comune e due rami", etichetta);
         size_t shared = 0, forks = 0, blocks = 0;
@@ -1067,30 +1104,31 @@ static void check_mk3(const GitData *data, const char *p_name,
         }
         for (size_t i = 0; i < sc.line_count; ++i) {
             const RenderLine *line = &sc.lines[i];
-            if (!hist.shared[line->to] || hist.shared[line->from]) continue;
+            if (!hist->shared[line->to] || hist->shared[line->from]) continue;
             ++forks;
             CHECK(line->kind == RENDER_LINE_BRANCH && line->dashed,
                   "%s: un ramo sembra proseguire il tratto comune", etichetta);
         }
         for (size_t i = 0; i < sc.block_count; ++i) {
             const RenderBranchBlock *block = &sc.blocks[i];
-            const BranchNode *b = &hist.branches[block->branch];
+            const BranchNode *b = &hist->branches[block->branch];
             if (b->is_long_lived) continue;
             ++blocks;
-            CHECK(block->commit == b->tip_pos && !hist.shared[block->commit] &&
+            CHECK(block->commit == b->tip_pos && !hist->shared[block->commit] &&
                   block->p.x == (double)lay.nodes[block->branch].lane,
                   "%s: blocco di %s fuori dal commit esclusivo", etichetta, b->name);
+            bool *selected = xcalloc(data->commit_count, sizeof *selected);
+            render_branch_selection(hist, block->branch, selected);
+            for (size_t ci = 0; ci < data->commit_count; ++ci)
+                CHECK(selected[ci] == (ci == b->tip_pos || hist->shared[ci]),
+                      "%s: selezione di %s errata sul commit %zu", etichetta, b->name, ci);
+            free(selected);
         }
         CHECK(shared == 2 && forks == 2 && blocks == 2,
               "%s: geometria del bivio incompleta (riuso=%d)", etichetta, reuse);
         render_free(&sc);
         layout_free(&lay);
     }
-    printf("%s: verificati '%s' e '%s' (fratelli, ambigui)\n", etichetta,
-           nome_nato_prima, nome_nato_dopo);
-    history_free(&hist);
-    free(names);
-    config_free(&cfg);
 }
 
 int main(int argc, char **argv)

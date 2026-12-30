@@ -10,7 +10,7 @@
  * riga, mai su una mezzeria):
  *  - nessun punto sta strettamente dentro un tratto orizzontale;
  *  - nessun punto di una catena diversa (proprietario diverso) sta dentro un
- *    tratto verticale.
+ *    tratto verticale; per i merge vale anche sulla stessa catena.
  * Le due proprieta' sono provate sul repository di prova, sul caso x/y/z, su
  * 30 rami mergiati e cancellati in sequenza e su un repository pseudo-casuale
  * (seme fisso) con rami che si sovrappongono.
@@ -18,7 +18,7 @@
  * Verifica inoltre: un punto per ogni commit, alla corsia e riga del layout,
  * con l'indice del commit (HEAD e anonimi marcati); un arco per ogni arco tra
  * commit, col gomito sulla riga giusta (primo genitore verticale, diramazione
- * e merge a 3 punti, diramazione ambigua tratteggiata, destinazione del merge
+ * a 3 punti e merge fino a 4, diramazione ambigua tratteggiata, destinazione del merge
  * marcata); un blocco-commit verde per ciascun primo commit di branch (nomi
  * uniti, rappresentante che preferisce HEAD) sotto il commit e un'etichetta
  * gialla per i tag sul commit puntato; colori di corsia deterministici; due
@@ -148,7 +148,8 @@ static void check_paths(const Render *sc, const Layout *lay, const char *tag)
                 for (size_t d = 0; d < sc->dot_count; d++) {
                     const RenderDot *dot = &sc->dots[d];
                     if (dot->p.x == x0 && strictly_between(dot->p.y, y0, y1) &&
-                        commit_owner(lay, dot->commit) != seg_owner) {
+                        (ln->kind == RENDER_LINE_MERGE_PARENT ||
+                         commit_owner(lay, dot->commit) != seg_owner)) {
                         CHECK(false,
                               "%s: il punto %zu (catena %zu) sta dentro il "
                               "tratto verticale dell'arco %zu (catena %zu)",
@@ -340,6 +341,36 @@ static void test_merge_continuation(void)
               "merge che prosegue: orizzontale a riga 2, poi verticale fino a P2");
     }
     render_free(&sc);
+}
+
+/* feature integra M1, poi main avanza a M2: il merge non deve toccare
+ * M2, anche se M1 e M2 hanno lo stesso proprietario. */
+static void test_merge_bypass(void)
+{
+    LayoutCommit cells[] = {{0, 0, 1, 1}, {1, 1, 0, 0}, {2, 2, 0, 0}};
+    LayoutCommitEdge edge = {0, 2, LAYOUT_CEDGE_MERGE_PARENT};
+    Layout lay = {.commits = cells, .commit_count = 3, .rows = 3, .lanes = 2,
+                  .cedges = &edge, .cedge_count = 1};
+    for (size_t side = 0; side < 2; ++side) {
+        cells[0].lane = 1 - side;
+        cells[1].lane = cells[2].lane = side;
+        Render sc;
+        render_build(&sc, NULL, NULL, &lay, NULL);
+        check_paths(&sc, &lay, "merge su M1");
+        const RenderLine *ln = sc.lines;
+        CHECK(sc.line_count == 1 && ln->n == 4 &&
+              pt_eq(ln->pts[0], 1 - side, 0) && pt_eq(ln->pts[1], 0.5, 0) &&
+              pt_eq(ln->pts[2], 0.5, 2) && pt_eq(ln->pts[3], side, 2) &&
+              sc.dots[2].merge_target && !sc.dots[1].merge_target,
+              "merge su M1: deviazione errata (lato %zu)", side);
+        render_free(&sc);
+        bool visible[] = {true, false, true};
+        RenderFilter filter = {visible, 0};
+        render_build(&sc, NULL, NULL, &lay, &filter);
+        CHECK(sc.line_count == 1 && sc.lines[0].n == 3,
+              "merge su M1: deviazione inutile con M2 nascosto");
+        render_free(&sc);
+    }
 }
 
 /* ---- layout vuoto --------------------------------------------------------- */
@@ -1011,7 +1042,7 @@ static size_t expected_edges(const Layout *lay)
     return n;
 }
 
-/* Un arco tratteggiato per ogni diramazione di un ramo con padre ambiguo. */
+/* Anche un ramo configurato puo' partire da un tratto ancora condiviso. */
 static size_t expected_dashed(const Layout *lay, const History *hist)
 {
     size_t n = 0;
@@ -1023,39 +1054,39 @@ static size_t expected_dashed(const Layout *lay, const History *hist)
             continue;
         size_t owner = lay->commits[ce->from].owner;
         if (owner != NO_IDX && owner < hist->branch_count &&
-            hist->branches[owner].state == PARENT_AMBIGUOUS)
+            (hist->branches[owner].state == PARENT_AMBIGUOUS ||
+             (hist->shared && hist->shared[ce->to])))
             n++;
     }
     return n;
 }
 
-static bool owner_ambiguous(const Layout *lay, const History *hist, size_t from)
+static bool ambiguous_fork(const Layout *lay, const History *hist, const RenderLine *ln)
 {
-    size_t owner = lay->commits[from].owner;
+    size_t owner = lay->commits[ln->from].owner;
     return owner != NO_IDX && owner < hist->branch_count &&
-           hist->branches[owner].state == PARENT_AMBIGUOUS;
+           (hist->branches[owner].state == PARENT_AMBIGUOUS ||
+            (hist->shared && hist->shared[ln->to]));
 }
 
-/* Forma dell'arco: verticale di 2 punti, oppure 3 punti con il gomito su una
- * riga (diramazione: verticale poi orizzontale; merge: orizzontale poi
- * verticale). Solo la diramazione di un padre ambiguo e' tratteggiata. */
+/* Verticale, gomito singolo o deviazione fra le corsie per i merge. */
 static void check_line_shape(const Render *sc, const Layout *lay,
                              const History *hist, const char *tag)
 {
     for (size_t i = 0; i < sc->line_count; i++) {
         const RenderLine *ln = &sc->lines[i];
-        if (ln->n != 2 && ln->n != 3) {
+        if (ln->n < 2 || ln->n > RENDER_MAX_POINTS) {
             CHECK(false, "%s: arco %zu con %zu punti", tag, i, ln->n);
             return;
         }
         if (ln->dashed &&
             (ln->kind != RENDER_LINE_BRANCH ||
-             !owner_ambiguous(lay, hist, ln->from))) {
+             !ambiguous_fork(lay, hist, ln))) {
             CHECK(false, "%s: arco %zu tratteggiato senza padre ambiguo", tag, i);
             return;
         }
         if (!ln->dashed && ln->kind == RENDER_LINE_BRANCH &&
-            owner_ambiguous(lay, hist, ln->from)) {
+            ambiguous_fork(lay, hist, ln)) {
             CHECK(false, "%s: diramazione %zu ambigua ma non tratteggiata", tag,
                   i);
             return;
@@ -1076,6 +1107,12 @@ static void check_line_shape(const Render *sc, const Layout *lay,
                 CHECK(false, "%s: arco %zu verticale con corsie diverse", tag, i);
                 return;
             }
+        } else if (ln->n == 4) {
+            CHECK(ln->kind == RENDER_LINE_MERGE_PARENT &&
+                  ln->pts[0].y == ln->pts[1].y && ln->pts[1].x == ln->pts[2].x &&
+                  ln->pts[2].y == ln->pts[3].y &&
+                  fabs(ln->pts[2].x - ln->pts[3].x) == 0.5,
+                  "%s: deviazione errata per l'arco %zu", tag, i);
         } else if (ln->kind == RENDER_LINE_BRANCH) {
             if (ln->pts[0].x != ln->pts[1].x ||
                 ln->pts[1].y != ln->pts[2].y) {
@@ -2184,6 +2221,7 @@ int main(int argc, char **argv)
 {
     test_hand_built();
     test_merge_continuation();
+    test_merge_bypass();
     test_empty();
     test_palette();
     test_label_collisions();

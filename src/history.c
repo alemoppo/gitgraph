@@ -97,6 +97,7 @@ typedef struct {
     bool trunk;           /* il rappresentante e' long-lived: famiglia di tronco */
     size_t f;            /* punto di diramazione, NO_POS se assente */
     size_t fork_dec;     /* punto di diramazione usato per la scelta del padre */
+    bool unresolved_fork; /* ambiguita' del bivio prima degli override */
     size_t first_own;    /* primo commit proprio, NO_POS se assente */
     size_t *cand;        /* indici famiglia candidati */
     size_t cand_count;
@@ -1338,6 +1339,7 @@ static void assign_family(Ctx *ctx, size_t fi)
     d.first_own_idx = NO_POS;
     if (!fam->trunk)
         deduce(ctx, fi, &d);
+    fam->unresolved_fork = d.state == PARENT_AMBIGUOUS && fam->fork_dec != NO_POS;
 
     for (size_t k = 0; k < fam->node_count; k++) {
         size_t node = fam->nodes[k];
@@ -1647,16 +1649,32 @@ static void mark_shared(Ctx *ctx)
 {
     History *h = ctx->out;
     h->shared = xcalloc(ctx->d->commit_count + 1, sizeof(bool));
+    /* "a = main" non decide chi prosegue la catena fra a e b. Solo
+     * "a = b" esclude a dai possibili proprietari del loro bivio.
+     * Considera anche gli alias e solo gli override sopravvissuti ai cicli. */
+    for (size_t i = 0; i < h->branch_count; ++i) {
+        const BranchNode *b = &h->branches[i];
+        if (b->state != PARENT_CONFIGURED) continue;
+        Family *fam = &ctx->families[ctx->node_family[i]];
+        if (!fam->unresolved_fork) continue;
+        void *parent = strmap_get(ctx->name_map, b->parent);
+        if (!parent) continue;
+        size_t pf = ctx->node_family[(size_t)(uintptr_t)parent - 1];
+        if (ctx->families[pf].fork_dec != fam->fork_dec) continue;
+        for (size_t j = 0; j < fam->fork_cand; ++j)
+            if (fam->cand[j] == pf)
+                fam->unresolved_fork = false;
+    }
     for (size_t i = 0; i < ctx->family_count; ++i) {
         const Family *fam = &ctx->families[i];
-        const BranchNode *b = node_at(ctx, fam->rep_node);
-        if (b->state != PARENT_AMBIGUOUS || fam->fork_dec == NO_POS) continue;
+        if (!fam->unresolved_fork) continue;
         bool unresolved = false;
         for (size_t j = 0; j < fam->fork_cand; ++j) {
             const Family *peer = &ctx->families[fam->cand[j]];
-            const BranchNode *other = node_at(ctx, peer->rep_node);
-            if (other->state == PARENT_AMBIGUOUS && peer->fork_dec == fam->fork_dec)
+            if (peer->unresolved_fork && peer->fork_dec == fam->fork_dec) {
                 unresolved = true;
+                break;
+            }
         }
         if (!unresolved) continue;
         for (size_t c = fam->fork_dec; c != NO_POS && ctx->trunk_at[c] == NO_POS &&

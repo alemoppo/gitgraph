@@ -120,6 +120,7 @@ typedef struct {
     char config_notice[384];
     History hist;
     Layout lay;
+    bool *branch_selection;
     Render sc;
     SDL_Texture *overview;
     GitWatch *watch;
@@ -1096,6 +1097,7 @@ static bool model_load(Model *m, const char *repo, const GuiSettings *settings,
 
 static void model_free(Model *m)
 {
+    free(m->branch_selection);
     gitwatch_close(m->watch);
     if (m->overview)
         SDL_DestroyTexture(m->overview);
@@ -1493,6 +1495,9 @@ static void app_select_branch(Model *m, App *app, size_t branch)
     app->compare_base = NO_IDX;
     app->sel_commit = tip;
     app->sel_branch = branch;
+    if (!m->branch_selection)
+        m->branch_selection = xcalloc(m->data.commit_count, sizeof(bool));
+    render_branch_selection(&m->hist, branch, m->branch_selection);
     app->panel_on = true;
     app_resize(m, app);
     /* La selezione di un branch si porta sul suo blocco-commit (la riga
@@ -2960,11 +2965,11 @@ static void draw_frame(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
         bool hot = false, dim = false;
         if (app->sel_active) {
             if (app->sel_is_branch) {
-                bool owned = ln->from < m->lay.commit_count &&
-                             m->lay.commits[ln->from].owner == app->sel_branch;
+                bool selected = ln->from < m->lay.commit_count &&
+                                m->branch_selection[ln->from];
                 hot = ln->from == app->sel_commit ||
-                      (owned && ln->kind != RENDER_LINE_MERGE_PARENT);
-                dim = !hot && !owned;
+                      (selected && ln->kind != RENDER_LINE_MERGE_PARENT);
+                dim = !hot && !selected;
             } else {
                 hot = ln->from == app->sel_commit || ln->to == app->sel_commit;
             }
@@ -3012,8 +3017,7 @@ static void draw_frame(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
         bool branch_selection = app->sel_active && app->sel_is_branch;
         bool hot = app->sel_active &&
                    (d->commit == app->sel_commit || d->commit == app->compare_base ||
-                    (branch_selection && m->lay.commits[d->commit].owner ==
-                                             app->sel_branch));
+                     (branch_selection && m->branch_selection[d->commit]));
         draw_commit_card(ren, font, app, d, m->data.commits[d->commit].hash,
                          hot, branch_selection && !hot);
     }
@@ -3034,7 +3038,7 @@ static void draw_frame(SDL_Renderer *ren, TTF_Font *font, Model *m, App *app)
             Uint8 alpha = 255;
             if (app->sel_active && app->sel_is_branch &&
                 (a->commit >= m->lay.commit_count ||
-                 m->lay.commits[a->commit].owner != app->sel_branch))
+                 !m->branch_selection[a->commit]))
                 alpha = 70;
             draw_anchor(ren, font, app, v, a, label_pt, alpha);
         }

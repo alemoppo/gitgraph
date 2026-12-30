@@ -47,12 +47,19 @@ void render_line_color(const RenderLine *line, uint8_t out[3])
  *  - stessa corsia: verticale di 2 punti;
  *  - diramazione (RENDER_LINE_BRANCH): verticale nella corsia del figlio fino
  *    alla riga del genitore, poi orizzontale fino alla corsia del genitore;
- *  - merge (e suggerito): orizzontale alla riga del figlio fino alla corsia del
- *    genitore, poi verticale in quella corsia fino al genitore. */
+ *  - merge: se la corsia del genitore e' occupata, la verticale passa
+ *    nello spazio accanto e rientra solo all'altezza del genitore. */
 static size_t route_line(RenderPt pts[RENDER_MAX_POINTS], RenderPt a, RenderPt b,
-                         RenderLineKind kind)
+                         RenderLineKind kind, bool bypass)
 {
     pts[0] = a;
+    if (bypass) {
+        double x = b.x + ((a.x < b.x || (a.x == b.x && b.x > 0)) ? -0.5 : 0.5);
+        pts[1] = (RenderPt){x, a.y};
+        pts[2] = (RenderPt){x, b.y};
+        pts[3] = b;
+        return 4;
+    }
     if (a.x == b.x) {
         pts[1] = b;
         return 2;
@@ -413,6 +420,13 @@ static bool anchor_overlaps(const RenderAnchor *a, const RenderAnchor *b)
 static void update_extent(Render *r)
 {
     double ex = r->lane_count > 0 ? (double)(r->lane_count - 1) : 0.0;
+    if (r->lane_count == 1) {
+        for (size_t i = 0; i < r->line_count; ++i)
+            if (r->lines[i].n == 4) {
+                ex = 0.5;
+                break;
+            }
+    }
     double ey = r->rows > 0 ? (double)(r->rows - 1) : 0.0;
     for (size_t i = 0; i < r->anchor_count; i++) {
         double x0, y0, x1, y1;
@@ -684,6 +698,33 @@ void render_filter_ancestors(const Layout *lay, size_t root, bool *visible)
     reachable_from(lay, visible, &root, 1);
 }
 
+void render_branch_selection(const History *hist, size_t branch, bool *selected)
+{
+    const GitData *data = hist->data;
+    size_t n = data->commit_count;
+    memset(selected, 0, n * sizeof *selected);
+    if (branch >= hist->branch_count || !hist->commit_owner) return;
+    size_t tip = hist->branches[branch].tip_pos;
+    if (tip >= n) return;
+    size_t owner = hist->commit_owner[tip];
+    /* Gli alias sulla stessa punta condividono la selezione. Un semplice
+     * puntatore sul tronco non deve invece accendere tutto il tronco. */
+    if (owner >= hist->branch_count || hist->branches[owner].tip_pos != tip)
+        owner = branch;
+    selected[tip] = true;
+    bool shared = false;
+    for (size_t ci = tip; ci < n;) {
+        if (hist->shared && hist->shared[ci])
+            shared = true;
+        else if (shared || hist->commit_owner[ci] != owner)
+            break;
+        selected[ci] = true;
+        const GitCommit *c = &data->commits[ci];
+        if (!c->parent_count || c->parent_idx[0] <= ci) break;
+        ci = c->parent_idx[0];
+    }
+}
+
 void render_build(Render *out, const GitData *data, const History *hist,
                   const Layout *lay, const RenderFilter *filter)
 {
@@ -735,6 +776,10 @@ void render_build(Render *out, const GitData *data, const History *hist,
     /* punti dei commit visibili: uno per cella, alla corsia e riga compatte */
     out->dot_count = nvis;
     out->dots = xcalloc(nvis ? nvis : 1, sizeof(RenderDot));
+    /* Righe visibili numerate da 1 (zero = nessuna). Il predecessore in
+     * corsia permette di verificare ogni merge in tempo costante. */
+    size_t *last = xcalloc(nl + 1, sizeof *last);
+    size_t *previous = xmalloc((nvis + 1) * sizeof *previous);
     for (size_t ci = 0; ci < n; ci++) {
         if (row_of[ci] == NO_IDX)
             continue;
@@ -744,16 +789,17 @@ void render_build(Render *out, const GitData *data, const History *hist,
         d->p.y = (double)row_of[ci];
         d->lane = lane_of[cell->lane];
         d->row = row_of[ci];
+        previous[d->row] = last[d->lane];
+        last[d->lane] = d->row + 1;
         d->commit = ci;
         d->head = (ci == head_ci);
         d->shared = hist && hist->shared && hist->shared[ci];
         d->anon = (cell->owner == NO_IDX && !d->shared);
         d->merge_target = false;
     }
+    free(last);
 
-    /* archi: uno per ogni arco con entrambi gli estremi visibili. La
-     * diramazione di un ramo con padre ambiguo si disegna tratteggiata (e' la
-     * ipotesi del layout). */
+    /* Un arco per ogni relazione con entrambi gli estremi visibili. */
     size_t cap = lay->cedge_count;
     out->lines = xcalloc(cap ? cap : 1, sizeof(RenderLine));
     size_t nlines = 0;
@@ -782,7 +828,9 @@ void render_build(Render *out, const GitData *data, const History *hist,
             ln->kind = RENDER_LINE_BRANCH;
             break;
         }
-        ln->n = route_line(ln->pts, a, b, ln->kind);
+        bool bypass = ln->kind == RENDER_LINE_MERGE_PARENT &&
+                      previous[row_of[ce->to]] > row_of[ce->from] + 1;
+        ln->n = route_line(ln->pts, a, b, ln->kind, bypass);
         ln->lane = lane_of[lay->commits[ce->from].lane];
         ln->dashed = false;
         if (ln->kind == RENDER_LINE_MERGE_PARENT)
@@ -790,12 +838,14 @@ void render_build(Render *out, const GitData *data, const History *hist,
         if (ln->kind == RENDER_LINE_BRANCH && hist) {
             size_t owner = lay->commits[ce->from].owner;
             if (owner != NO_IDX && owner < hist->branch_count &&
-                hist->branches[owner].state == PARENT_AMBIGUOUS)
+                (hist->branches[owner].state == PARENT_AMBIGUOUS ||
+                 out->dots[row_of[ce->to]].shared))
                 ln->dashed = true;
         }
         nlines++;
     }
     out->line_count = nlines;
+    free(previous);
 
     /* riferimenti: un blocco per primo commit del branch (nomi uniti, col
      * rappresentante per primo) e un'etichetta per commit puntato dai tag.

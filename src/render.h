@@ -22,15 +22,14 @@
  *    alla corsia del genitore (3 punti);
  *  - genitore di merge: orizzontale alla riga del commit di merge fino alla
  *    corsia del genitore, poi verticale in quella corsia fino al genitore
- *    (3 punti);
+ *    (3 punti). Se attraverserebbe un altro commit, passa fra le corsie
+ *    e rientra alla riga del genitore (4 punti);
  *  - gli archi di merge si disegnano piu' sottili e piu' trasparenti delle
  *    catene e il commit di destinazione viene evidenziato (merge_target): cosi'
  *    un branch che continua dopo il merge non sembra puntare alla punta;
- *  - tratteggio: non si disegnano archi a livello di branch. Quando il padre di
- *    un ramo e' ambiguo, il suo arco di diramazione (dal commit proprietario
- *    piu' vecchio al primo genitore) si disegna tratteggiato, come ipotesi da
- *    confermare con [parents]; la paternita' coincide con la catena dei commit
- *    e non si duplica.
+ *  - tratteggio: l'arco di diramazione di un ramo con padre ambiguo o
+ *    con base ancora condivisa e' tratteggiato. Non si aggiungono archi
+ *    fra i blocchi dei branch.
  *
  * BLOCCHI DEI BRANCH. Il nome di un branch non e' un'etichetta laterale: e' un
  * riquadro-commit verde sulla corsia, in una riga propria subito sotto il primo
@@ -91,15 +90,15 @@ typedef enum {
     RENDER_LINE_BRANCH        /* diramazione: primo genitore in altra corsia */
 } RenderLineKind;
 
-#define RENDER_MAX_POINTS 3
+#define RENDER_MAX_POINTS 4
 
 typedef struct {
     RenderPt pts[RENDER_MAX_POINTS];
-    size_t n;      /* punti usati (2 o 3) */
+    size_t n;      /* punti usati (2..4) */
     size_t lane;   /* corsia del figlio */
     size_t from;   /* commit di partenza (il figlio) */
     size_t to;     /* commit di arrivo (il genitore) */
-    bool dashed;   /* true per la diramazione di un padre ambiguo */
+    bool dashed;   /* padre ambiguo o bivio condiviso */
     RenderLineKind kind;
 } RenderLine;
 
@@ -271,6 +270,10 @@ void render_filter_local(const GitData *data, const History *hist,
 /* Visibili solo i commit raggiungibili da `root` (storia ancestrale, seguendo
  * tutti i genitori; `root` compreso), o nessuno se `root` e' fuori dal log. */
 void render_filter_ancestors(const Layout *lay, size_t root, bool *visible);
+
+/* Maschera di selezione: commit propri e tratto condiviso adiacente.
+ * Il chiamante fornisce un elemento per commit di hist->data. */
+void render_branch_selection(const History *hist, size_t branch, bool *selected);
 
 /* Costruisce la scena. `data` puo' essere NULL (nessun commit di HEAD noto
  * ne' tag); `hist` puo' essere NULL (nessun blocco di branch); `lay` non NULL.

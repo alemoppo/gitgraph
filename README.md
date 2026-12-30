@@ -313,6 +313,11 @@ nella sezione "Rendering").
   rami sono sotto i rispettivi primi commit esclusivi. Se `[parents]`
   risolve il bivio, il tratto comune passa nella corsia del padre indicato.
   Git non registra l'ordine di creazione dei rami.
+- **Configurare il tronco comune**: con `branch1 = main`, `branch2 = main`
+  o entrambe le righe proposte da `--suggest-parents`, B1 e B2 restano
+  condivisi. Le righe confermano il padre dei rami, ma lasciano aperta
+  l'attribuzione dei due commit. `branch2 = branch1` assegna invece B1 e
+  B2 a `branch1`; la relazione inversa li assegna a `branch2`.
 - **Gli ambigui si risolvono con `[parents]`**: finche' il padre non e'
   dichiarato in `graph.cfg`, il caso resta ambiguo e il layout mostra il
   suggerimento come tratteggio. Un override valido ha precedenza assoluta e
@@ -440,17 +445,18 @@ Cosa si vede:
   **diramazione** e' verticale nella corsia del figlio fino alla riga del
   genitore, poi orizzontale fino alla corsia del genitore; il **genitore di
   merge** e' orizzontale alla riga del commit di merge fino alla corsia del
-  genitore, poi verticale in quella corsia fino al genitore. Le due proprieta'
-  (nessun punto dentro un tratto orizzontale, nessun punto di un'altra catena
-  dentro un tratto verticale) sono verificate dal test `render`.
+  genitore, poi verticale in quella corsia fino al genitore. Se la verticale
+  attraverserebbe un altro commit visibile, passa nello spazio fra le corsie
+  e rientra all'altezza del commit integrato. Per esempio, se `feature`
+  integra M1 e `main` avanza a M2, la linea aggira M2 e arriva a M1.
 - **Archi di merge**: il genitore di merge (e i successivi) si disegna piu'
   sottile e con una tinta blu; il riquadro del commit al quale arriva
   l'arco riprende la stessa tinta, anche quando il ramo prosegue oltre.
 - **Diramazioni ambigue**: non si disegnano archi a livello di branch. Quando il
   padre e' ambiguo (padre suggerito, vedi il modello), l'arco di diramazione
   dal commit proprietario piu' vecchio al primo genitore si disegna
-  **tratteggiato**, come ipotesi da confermare con `[parents]`; la paternita'
-  coincide con la catena dei commit e non si duplica.
+  **tratteggiato**. Il tratteggio resta anche all'ingresso di un tratto
+  condiviso quando `[parents]` indica solo il tronco comune.
 - **Branch e tag**: riquadri collegati al commit. Il nome di ogni branch e'
   in un riquadro-commit **verde** centrato sulla corsia, in una **riga propria
   subito sotto il primo commit del ramo** (il piu' vecchio commit posseduto dal
@@ -472,7 +478,8 @@ Cosa si vede:
   127 byte di testo.
 - **Selezione**: il click sinistro su un commit lo seleziona (bordo blu) ed
   evidenzia gli archi verso i suoi genitori e figli; il click su un blocco di
-  branch seleziona il ramo, evidenzia i suoi commit e l'arco di diramazione e
+  branch seleziona il ramo, evidenzia i suoi commit, il tratto condiviso
+  adiacente lungo i primi genitori e l'arco di diramazione e
   attenua il resto; il click su un'etichetta di tag seleziona il commit
   puntato. Il click nel vuoto deseleziona. Il trascinamento non seleziona.
 - **Pannello dei dettagli** (~380 px): si accende di default quando c'e' una
@@ -778,7 +785,7 @@ Diciannove test senza finestra (15 se la GUI non e' compilata):
 5. `render` verifica la geometria della scena (fasi 5 e 6): un punto per commit
    alla sua corsia e riga (con indice del commit, HEAD marcato, anonimi
    marcati), un arco per ogni arco tra commit con gli estremi sulle celle, il
-   primo genitore verticale di 2 punti, diramazione e merge di 3 punti con il
+   primo genitore verticale di 2 punti, diramazione di 3 e merge fino a 4 punti con il
    gomito **sulla riga** giusta (verificati anche su un layout costruito a
    mano, con coordinate attese), le diramazioni ambigue tratteggiate (e solo
    quelle, col conteggio atteso), i **blocchi branch** (un blocco per commit di
