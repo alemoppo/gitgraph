@@ -1,23 +1,29 @@
-# GitGraph portatile per Windows x64
+# GitGraph for Windows x64
 
-Copia solo [gitgraph.exe](gitgraph.exe?raw=true). Servono Windows 10/11 a
-64 bit e Git nel PATH. Le librerie sono incorporate e i font sono quelli
-di Windows. L'eseguibile non e' firmato: SmartScreen puo' chiedere conferma.
+**[Download gitgraph.exe](gitgraph.exe?raw=true)** · [Full guide](../README.md)
 
-Con un doppio clic si apre il repository che contiene l'eseguibile oppure
-il selettore di cartelle. Puoi anche specificare un percorso:
+You need Windows 10 or 11 (x64) and [Git for Windows](https://gitforwindows.org/)
+on `PATH`. The executable includes its libraries and uses Windows fonts.
+It is unsigned, so SmartScreen may ask for confirmation.
 
-    gitgraph.exe "C:\progetti\repo"
+Drag a repository folder onto `gitgraph.exe`, or run it from PowerShell:
 
-Il menu **Repository** (`Ctrl+G`) offre ricerca avanzata, modifiche locali,
-cronologia di un file e gestione dei tag locali. Il grafo segue i cambiamenti
-del repository senza fetch automatici. `F5` esegue il fetch dal remoto.
+```powershell
+.\gitgraph.exe "C:\Projects\my-repo"
+```
 
-Per leggere le licenze incorporate:
+Double-clicking the executable opens the nearest repository containing it,
+or a folder picker if there is none.
 
-    gitgraph.exe --licenses
+- `Ctrl+F` searches branches, tags, commits, authors, and messages.
+- `Ctrl+G` opens the **Repository** menu for file history, uncommitted
+  changes, advanced search, and local tags.
+- `F5` fetches remote changes. GitGraph reloads local changes automatically.
+
+Browsing is read-only. **Update** and **Go here** can change working files.
+**Local tags** can create and delete tags without pushing them.
+
+Run `.\gitgraph.exe --licenses` to view the embedded license notices.
 
 Portions of this software are copyright (c) 2025 The FreeType Project
 (https://freetype.org). All rights reserved.
-
-[Istruzioni di compilazione e utilizzo](../README.md)
